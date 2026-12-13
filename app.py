@@ -1,14 +1,17 @@
 """
-Lead Enrichment Tool (premium edition)
-Upload scraped lead sheets -> finds emails + owner names, business type, working region,
-scores each homepage for SEO, removes repeats and leads with no website/email,
-and exports to CSV, Excel, Google Sheets, PDF, JSON or copy-paste.
+Bhai SEO - Leads & Email Generation Tool
+Upload scraped lead sheets -> the tool finds emails, owner names, business type, region,
+an SEO score and a real observation for each business (with the source of every finding),
+removes repeats and leads with no website/email, optionally writes personalised emails from
+your own templates ({placeholders}), and exports to CSV, Excel, Google Sheets, PDF, JSON
+or copy-paste.
 """
 
+import base64
 import io
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from urllib.parse import unquote, urljoin, urlparse
@@ -23,7 +26,15 @@ from bs4 import BeautifulSoup
 urllib3.disable_warnings()
 
 # =====================================================================
-# SETTINGS
+# BRAND
+# =====================================================================
+BRAND = "Bhai SEO"
+BRAND_SITE = "https://bhaiseo.com/"
+BRAND_EMAIL = "thebhaiseo@gmail.com"
+NAVY, CREAM, GOLD = "#0B1F3A", "#F7F2E8", "#B8924A"
+
+# =====================================================================
+# CRAWLER SETTINGS
 # =====================================================================
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -126,20 +137,24 @@ TYPE_PATTERNS = {
 
 
 def classify_type(name_text, meta_text, body_text):
-    """Score each business type: name hits count most, then title/headings, then body text."""
+    """Returns (type, where_the_evidence_came_from)."""
     name_text, meta_text, body_text = name_text.lower(), meta_text.lower(), body_text.lower()
-    scores = {}
+    best, best_total, best_parts = "Unknown", 0, (0, 0, 0)
     for t, pats in TYPE_PATTERNS.items():
-        s = 0
+        n = m = b = 0
         for p in pats:
             if p.search(name_text):
-                s += 6
+                n += 6
             if p.search(meta_text):
-                s += 3
-            s += min(len(p.findall(body_text)), 6) * 0.5
-        scores[t] = s
-    best = max(scores, key=scores.get)
-    return best if scores[best] >= 3 else "Unknown"
+                m += 3
+            b += min(len(p.findall(body_text)), 6) * 0.5
+        total = n + m + b
+        if total > best_total:
+            best, best_total, best_parts = t, total, (n, m, b)
+    if best_total < 3:
+        return "Unknown", ""
+    labels = ["Business name or category in your sheet", "Website title and headings", "Website text"]
+    return best, labels[best_parts.index(max(best_parts))]
 
 
 # =====================================================================
@@ -211,8 +226,10 @@ def country_from_host(host):
 
 
 def detect_region(weighted_texts, country):
+    """weighted_texts: list of (text, weight, label). Returns (main, others, source_label)."""
     counts = Counter()
-    for text, weight in weighted_texts:
+    by_label = defaultdict(Counter)
+    for text, weight, label in weighted_texts:
         t = text.lower()
         if not t:
             continue
@@ -224,10 +241,13 @@ def detect_region(weighted_texts, country):
             n = sum(len(p.findall(t)) for p in pats)
             if n:
                 counts[canon] += n * weight
+                by_label[canon][label] += n * weight
     if not counts:
-        return "", ""
+        return "", "", ""
     ranked = [r for r, _ in counts.most_common()]
-    return ranked[0], ", ".join(ranked[1:4])
+    main = ranked[0]
+    source = by_label[main].most_common(1)[0][0]
+    return main, ", ".join(ranked[1:4]), source
 
 
 # =====================================================================
@@ -303,18 +323,20 @@ def clean_email(e):
 
 
 def extract_emails(soup):
+    """Returns a list of (email, how_it_was_found)."""
     found = []
     for a in soup.select('a[href^="mailto:"]'):
         mail = unquote(a["href"][7:].split("?")[0])
-        found += [m.strip() for m in mail.split(",")]
+        found += [(m.strip(), "email link") for m in mail.split(",")]
     for el in soup.select("[data-cfemail]"):
-        found.append(decode_cf_email(el["data-cfemail"]))
-    found += EMAIL_RE.findall(soup.get_text(" ", strip=True))
-    out = []
-    for e in found:
+        found.append((decode_cf_email(el["data-cfemail"]), "protected email link"))
+    found += [(e, "page text") for e in EMAIL_RE.findall(soup.get_text(" ", strip=True))]
+    out, seen = [], set()
+    for e, how in found:
         e = clean_email(e)
-        if e and e not in out:
-            out.append(e)
+        if e and e not in seen:
+            seen.add(e)
+            out.append((e, how))
     return out
 
 
@@ -396,17 +418,18 @@ def places_from_jsonld(blocks):
 
 
 def find_owner_name(soup, blocks):
+    """Returns (name, evidence) or (None, None)."""
     for raw in names_from_jsonld(blocks):
         name = tidy_name(raw)
         if name:
-            return name
+            return name, "website structured data (founder/owner)"
     text = soup.get_text(" ", strip=True)
     for pat in NAME_PATTERNS:
         for m in pat.finditer(text):
             name = tidy_name(m.group(1))
             if name:
-                return name
-    return None
+                return name, "page text: “" + m.group(0).strip()[:80] + "”"
+    return None, None
 
 
 def find_links(soup, base_url):
@@ -457,10 +480,10 @@ def pick_email(emails, site_host):
 
 
 # =====================================================================
-# SEO SCORE (homepage, 100 points)
+# HOMEPAGE REVIEW: SEO score, observation, site content
 # =====================================================================
 def seo_audit(soup, final_url, elapsed, region):
-    """Returns (score 0-100, list of issues). Based on the homepage only."""
+    """Returns (score 0-100, list of issues). Homepage only."""
     score, issues = 0, []
 
     if final_url.startswith("https://"):
@@ -572,9 +595,87 @@ def seo_audit(soup, final_url, elapsed, region):
 
 
 def seo_rating(score):
-    if score is None or score == "":
+    if score is None or score == "" or pd.isna(score):
         return ""
     return "Strong" if score >= 75 else "Average" if score >= 50 else "Weak"
+
+
+def _short(text, n=70):
+    text = re.sub(r"\s+", " ", (text or "")).strip()
+    return text if len(text) <= n else text[:n].rsplit(" ", 1)[0] + "…"
+
+
+GENERIC_TITLES = {"home", "homepage", "home page", "welcome", "untitled", "index",
+                  "just another wordpress site", "default"}
+
+
+def build_observation(soup, final_url, elapsed, region):
+    """Picks the most specific real finding on the homepage. Returns (sentence, section)."""
+    title = soup.title.string.strip() if soup.title and soup.title.string else ""
+    md = soup.find("meta", attrs={"name": re.compile(r"^description$", re.I)})
+    desc = (md.get("content") or "").strip() if md else ""
+    h1s = soup.find_all("h1")
+    imgs = soup.find_all("img")
+    city = region.split(",")[0].strip() if region else ""
+    words = len(" ".join(t.get_text(" ", strip=True)
+                         for t in soup.find_all(["p", "h1", "h2", "h3", "h4", "li"])).split())
+
+    if final_url.startswith("http://"):
+        return ("Your website loads over http rather than https, so browsers can show a “Not secure” warning.",
+                "Homepage address (" + final_url + ")")
+    if not title:
+        return ("Your homepage has no title tag, so Google has to guess what to show in search results.",
+                "Homepage <title> tag (none found)")
+    if title.lower().strip() in GENERIC_TITLES or len(title) < 12:
+        return (f"Your homepage title is just “{_short(title)}”, so Google has little to show people "
+                "searching for you.", "Homepage <title> tag")
+    if not desc:
+        return ("Your homepage has no meta description, so Google picks the text shown under your listing.",
+                "Homepage <head> (meta description not found)")
+    if city and city.lower() not in title.lower():
+        return (f"Your homepage title (“{_short(title)}”) doesn’t mention {city}.",
+                "Homepage <title> tag")
+    if not h1s:
+        return ("Your homepage has no main heading (H1), so it’s less clear to Google what the page is about.",
+                "Homepage headings (no H1 found)")
+    if len(imgs) >= 3:
+        missing = sum(1 for i in imgs if not (i.get("alt") or "").strip())
+        if missing / len(imgs) >= 0.5:
+            return (f"{missing} of the {len(imgs)} images on your homepage have no alt text.",
+                    "Homepage images")
+    if not soup.find("meta", attrs={"name": re.compile(r"^viewport$", re.I)}):
+        return ("Your homepage isn’t set up for mobile screens (no viewport tag).",
+                "Homepage <head> (viewport tag not found)")
+    if not soup.find("script", type="application/ld+json"):
+        return ("Your website has no local business markup, so Google can’t read your address and "
+                "services directly.", "Homepage structured data (none found)")
+    if words < 150:
+        return (f"Your homepage has only about {words} words of text, which is thin for Google.",
+                "Homepage text")
+    if elapsed and elapsed > 4:
+        return (f"Your homepage took about {elapsed:.0f} seconds to respond when I checked.",
+                "Homepage load check")
+    if h1s:
+        h1 = _short(h1s[0].get_text(" ", strip=True), 80)
+        if h1:
+            return (f"Your homepage opens with “{h1}”.", "Homepage main heading (H1)")
+    return "", ""
+
+
+def site_snippet(soup):
+    """A short description of what the site says. Returns (text, section)."""
+    md = soup.find("meta", attrs={"name": re.compile(r"^description$", re.I)})
+    desc = (md.get("content") or "").strip() if md else ""
+    if len(desc) >= 40:
+        return _short(desc, 220), "Homepage meta description"
+    for p in soup.find_all("p"):
+        t = p.get_text(" ", strip=True)
+        if len(t) >= 60:
+            return _short(t, 220), "Homepage first paragraph"
+    h1 = soup.find("h1")
+    if h1 and h1.get_text(strip=True):
+        return _short(h1.get_text(" ", strip=True), 160), "Homepage main heading (H1)"
+    return "", ""
 
 
 def pagespeed(url, key):
@@ -628,14 +729,20 @@ def mail_domain_status(domain):
 # =====================================================================
 # ONE BUSINESS
 # =====================================================================
+LEAD_COLS = [
+    "Owner Full Name", "Owner First Name", "Owner Last Name", "Email", "Email Check",
+    "Business Type", "Working Region", "Other Regions", "SEO Score", "SEO Rating", "SEO Issues",
+    "PageSpeed Performance", "PageSpeed SEO", "Observation", "Site Content", "Site Title",
+    "Meta Description", "H1", "Name Source", "Email Source", "Business Type Source",
+    "Region Source", "SEO Source", "Observation Source", "Site Content Source",
+    "Skipped Emails", "Status",
+]
+NUMERIC_COLS = ("SEO Score", "PageSpeed Performance", "PageSpeed SEO")
+
+
 def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_pages,
                  psi_on=False, psi_key=""):
-    out = {"Owner Full Name": "", "Owner First Name": "", "Owner Last Name": "",
-           "Email": "", "Email Check": "", "Business Type": "", "Working Region": "",
-           "Other Regions": "", "SEO Score": None, "SEO Rating": "", "SEO Issues": "",
-           "PageSpeed Performance": None, "PageSpeed SEO": None,
-           "Name Source Page": "", "Email Source Page": "", "Skipped Emails": "",
-           "Status": ""}
+    out = {c: ("" if c not in NUMERIC_COLS else None) for c in LEAD_COLS}
 
     name_text = f"{name_hint} {category_hint}"
     url = normalize_url(raw_url)
@@ -682,27 +789,27 @@ def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_p
                 meta_text += " . " + page_meta_text(soup)
                 if len(body_text) < 12000:
                     body_text += " " + soup.get_text(" ", strip=True)[:6000]
-                for e in extract_emails(soup):
+                for e, how in extract_emails(soup):
                     if e not in [x[0] for x in emails]:
-                        emails.append((e, page_url))
+                        emails.append((e, f"{page_url} — {how}"))
                 if not out["Owner Full Name"]:
-                    nm = find_owner_name(soup, blocks)
+                    nm, evidence = find_owner_name(soup, blocks)
                     if nm:
                         out["Owner Full Name"] = nm
                         out["Owner First Name"] = nm.split()[0]
                         out["Owner Last Name"] = nm.split()[-1]
-                        out["Name Source Page"] = page_url
+                        out["Name Source"] = f"{page_url} — {evidence}"
 
             if not emails:  # fallback: emails hidden in the page code
                 for page_url, _s, raw in pages:
                     for e in EMAIL_RE.findall(unquote(raw)):
                         e = clean_email(e)
                         if e and e not in [x[0] for x in emails]:
-                            emails.append((e, page_url))
+                            emails.append((e, f"{page_url} — page code"))
 
             best, src, skipped = pick_email(emails, host)
             out["Email"] = best or ""
-            out["Email Source Page"] = src or ""
+            out["Email Source"] = src or ""
             out["Skipped Emails"] = "; ".join(skipped)
             if best:
                 out["Status"] = "OK"
@@ -714,19 +821,229 @@ def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_p
             else:
                 out["Status"] = "Nothing found"
 
-    out["Business Type"] = classify_type(name_text, meta_text, body_text)
-    region, others = detect_region(
-        [(address_hint, 20), (place_text, 10), (meta_text, 3), (body_text, 1)], country)
-    out["Working Region"], out["Other Regions"] = region, others
+    out["Business Type"], out["Business Type Source"] = classify_type(name_text, meta_text, body_text)
+    region, others, region_src = detect_region(
+        [(address_hint, 20, "Address column in your sheet"),
+         (place_text, 10, "Website structured data (address / area served)"),
+         (meta_text, 3, "Website titles and headings"),
+         (body_text, 1, "Website text")], country)
+    out["Working Region"], out["Other Regions"], out["Region Source"] = region, others, region_src
 
     if home:
-        score, issues = seo_audit(home[0], home[1], home[2], region)
+        soup, final_url, took = home
+        score, issues = seo_audit(soup, final_url, took, region)
         out["SEO Score"] = score
         out["SEO Rating"] = seo_rating(score)
         out["SEO Issues"] = "; ".join(issues[:4])
+        out["SEO Source"] = f"Homepage review of {final_url}"
+        obs, section = build_observation(soup, final_url, took, region)
+        out["Observation"] = obs
+        out["Observation Source"] = f"{final_url} — {section}" if obs else ""
+        snippet, sec = site_snippet(soup)
+        out["Site Content"] = snippet
+        out["Site Content Source"] = f"{final_url} — {sec}" if snippet else ""
+        out["Site Title"] = _short(soup.title.string.strip(), 120) if soup.title and soup.title.string else ""
+        md = soup.find("meta", attrs={"name": re.compile(r"^description$", re.I)})
+        out["Meta Description"] = _short((md.get("content") or "").strip(), 200) if md else ""
+        h1 = soup.find("h1")
+        out["H1"] = _short(h1.get_text(" ", strip=True), 120) if h1 else ""
         if psi_on and out["Email"]:
-            out["PageSpeed Performance"], out["PageSpeed SEO"] = pagespeed(home[1], psi_key)
+            out["PageSpeed Performance"], out["PageSpeed SEO"] = pagespeed(final_url, psi_key)
     return out
+
+
+# =====================================================================
+# EMAIL TEMPLATES ({placeholders})
+# =====================================================================
+TEMPLATE_LABELS = ["Initial Email", "Follow-up 1", "Follow-up 2", "Follow-up 3"]
+PH_RE = re.compile(r"\{([^{}]+)\}")
+
+
+def norm_key(s):
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+ALIAS_GROUPS = {
+    "first_name": ["name", "firstname", "ownername", "ownerfirstname", "owner", "contactname",
+                   "recipient", "recipientname", "ownersname", "fname", "ownerfirst"],
+    "full_name": ["fullname", "ownerfullname", "ownersfullname", "fullownername"],
+    "last_name": ["lastname", "ownerlastname", "surname", "lname"],
+    "business": ["businessname", "business", "company", "companyname", "leadname"],
+    "website": ["website", "websiteurl", "url", "site", "siteurl", "link", "websitelink"],
+    "domain": ["domain", "websitedomain"],
+    "email": ["email", "emailaddress", "leademail", "theiremail"],
+    "type": ["businesstype", "type", "niche", "industry", "trade", "category"],
+    "region": ["region", "workingregion", "location", "city", "area", "serviceareas", "serviceregion"],
+    "seo_score": ["seoscore", "score", "seopoints", "sitescore", "websitescore"],
+    "seo_rating": ["seorating", "rating", "scorerating"],
+    "seo_issues": ["seoissues", "issues", "problems", "seoproblems", "seoissue", "issue", "problem"],
+    "observation": ["observation", "observations", "specificobservation", "personalizedobservation",
+                    "personalisedobservation", "customobservation", "finding", "websitefinding"],
+    "site_content": ["sitecontent", "websitecontent", "content", "sitesummary", "websitesummary",
+                     "whattheydo", "aboutthem", "aboutcontent"],
+    "site_title": ["sitetitle", "pagetitle", "title", "websitetitle"],
+    "meta_description": ["metadescription", "description", "sitedescription"],
+    "h1": ["h1", "mainheading", "headline", "homepageheading"],
+    "sender_name": ["myname", "yourname", "sendername", "sender", "from", "signoff"],
+    "agency": ["agency", "agencyname", "myagency", "youragency", "mycompany", "yourcompany",
+               "mybusiness", "yourbusiness", "mybrand", "yourbrand"],
+    "my_website": ["mywebsite", "yourwebsite", "myurl", "yoururl", "agencywebsite", "mysite", "yoursite"],
+    "my_email": ["myemail", "youremail", "agencyemail", "senderemail", "myemailaddress"],
+}
+ALIAS = {a: canon for canon, aliases in ALIAS_GROUPS.items() for a in aliases}
+
+
+def _s(r, col):
+    v = r.get(col, "")
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return ""
+    return str(v).strip()
+
+
+def field_value(canon, r, sender):
+    """Returns (value, source). An empty value means the detail was not found."""
+    if canon in ("first_name", "full_name", "last_name"):
+        col = {"first_name": "Owner First Name", "full_name": "Owner Full Name",
+               "last_name": "Owner Last Name"}[canon]
+        v = _s(r, col)
+        if v:
+            return v, _s(r, "Name Source")
+        return "there", "No owner name found, so “there” was used"
+    if canon == "business":
+        return _s(r, "Business Name"), "Your uploaded sheet"
+    if canon == "website":
+        return _s(r, "Website URL"), "Your uploaded sheet"
+    if canon == "domain":
+        u = normalize_url(_s(r, "Website URL"))
+        return (host_of(u) if u else ""), "Your uploaded sheet"
+    if canon == "email":
+        return _s(r, "Email"), _s(r, "Email Source")
+    if canon == "type":
+        v = _s(r, "Business Type")
+        return ("" if v == "Unknown" else v), _s(r, "Business Type Source")
+    if canon == "region":
+        return _s(r, "Working Region"), _s(r, "Region Source")
+    if canon == "seo_score":
+        v = r.get("SEO Score")
+        ok = v is not None and not (isinstance(v, float) and pd.isna(v)) and v != ""
+        return (str(int(float(v))) if ok else ""), _s(r, "SEO Source")
+    if canon == "seo_rating":
+        return _s(r, "SEO Rating"), _s(r, "SEO Source")
+    if canon == "seo_issues":
+        return _s(r, "SEO Issues"), _s(r, "SEO Source")
+    if canon == "observation":
+        return _s(r, "Observation"), _s(r, "Observation Source")
+    if canon == "site_content":
+        return _s(r, "Site Content"), _s(r, "Site Content Source")
+    if canon == "site_title":
+        return _s(r, "Site Title"), _s(r, "SEO Source")
+    if canon == "meta_description":
+        return _s(r, "Meta Description"), _s(r, "SEO Source")
+    if canon == "h1":
+        return _s(r, "H1"), _s(r, "SEO Source")
+    mine = {"sender_name": "name", "agency": "agency", "my_website": "website", "my_email": "email"}
+    if canon in mine:
+        return (sender.get(mine[canon], "") or "").strip(), "Your details (settings)"
+    return "", ""
+
+
+def lookup(ph, r, extras, sender):
+    """Returns (value, source, known)."""
+    k = norm_key(ph)
+    canon = ALIAS.get(k)
+    if canon:
+        v, src = field_value(canon, r, sender)
+        return v, src, True
+    for col, val in (extras or {}).items():
+        if norm_key(col) == k:
+            return str(val).strip(), f"Your uploaded sheet (column “{col}”)", True
+    return "", "", False
+
+
+def render_template(tpl, r, extras, sender):
+    """Replaces only {curly bracket} placeholders. Returns (text, used, missing, unknown)."""
+    used, missing, unknown = {}, [], []
+
+    def sub(m):
+        ph = m.group(0)
+        v, src, known = lookup(m.group(1), r, extras, sender)
+        if not known:
+            unknown.append(ph)
+            return ph
+        if v == "":
+            missing.append(ph)
+            return ph
+        used[ph] = (v, src)
+        if ALIAS.get(norm_key(m.group(1))) == "observation":
+            before = m.string[:m.start()].rstrip()
+            after = m.string[m.end():m.end() + 1]
+            if before and before[-1] not in ".!?:\n" and v.startswith("Your "):
+                v = "your " + v[5:]          # mid-sentence: “still your homepage…”
+            if v.endswith(".") and after == ".":
+                v = v[:-1]                   # template already adds the full stop
+        return v
+
+    return PH_RE.sub(sub, tpl), used, missing, unknown
+
+
+def attach_emails(df, extras_list, templates, sender):
+    """Adds one column per template you provided, plus fill sources and a review flag."""
+    active = [(lab, t) for lab, t in zip(TEMPLATE_LABELS, templates) if (t or "").strip()]
+    if not active or df.empty:
+        return df
+    out = df.copy()
+    cols = {lab: [] for lab, _ in active}
+    fills, reviews = [], []
+    for i, r in enumerate(df.to_dict("records")):
+        extras = extras_list[i] if i < len(extras_list) else {}
+        used_all, missing_all, unknown_all = {}, [], []
+        for lab, t in active:
+            text, used, missing, unknown = render_template(t, r, extras, sender)
+            cols[lab].append(text)
+            used_all.update(used)
+            missing_all += missing
+            unknown_all += unknown
+        fills.append(" | ".join(
+            f"{ph} → {_short(v, 60)} (source: {src or 'n/a'})" for ph, (v, src) in used_all.items()))
+        notes = []
+        if missing_all:
+            notes.append("Not found for this lead: " + ", ".join(dict.fromkeys(missing_all)))
+        if unknown_all:
+            notes.append("Placeholder not recognised: " + ", ".join(dict.fromkeys(unknown_all)))
+        reviews.append("; ".join(notes))
+    for lab, vals in cols.items():
+        out[lab] = vals
+    out["Email Fill Sources"] = fills
+    out["Needs Review"] = reviews
+    return out
+
+
+def fill_table(r, extras, templates, sender):
+    """Per-lead breakdown of every placeholder: what it became and where it came from."""
+    rows, seen = [], set()
+    for lab, t in zip(TEMPLATE_LABELS, templates):
+        if not (t or "").strip():
+            continue
+        for m in PH_RE.finditer(t):
+            ph = m.group(0)
+            if ph.lower() in seen:
+                continue
+            seen.add(ph.lower())
+            v, src, known = lookup(m.group(1), r, extras, sender)
+            if not known:
+                rows.append({"Placeholder": ph, "Filled with": "(not recognised, left as is)", "Source": ""})
+            elif v == "":
+                rows.append({"Placeholder": ph, "Filled with": "(not found, left as is)", "Source": ""})
+            else:
+                rows.append({"Placeholder": ph, "Filled with": _short(v, 120), "Source": src})
+    return pd.DataFrame(rows, columns=["Placeholder", "Filled with", "Source"])
+
+
+def template_status_line(templates):
+    parts = []
+    for lab, t in zip(TEMPLATE_LABELS, templates):
+        parts.append(f"{lab} {'✓' if (t or '').strip() else '–'}")
+    return "  ·  ".join(parts)
 
 
 # =====================================================================
@@ -779,12 +1096,13 @@ def safe_cell(v):
 # =====================================================================
 # EXPORTS
 # =====================================================================
-NAVY, CREAM, GOLD = "#0B1F3A", "#F7F2E8", "#B8924A"
-
-
 def to_xlsx(df):
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
+    wide = set(TEMPLATE_LABELS) | {"Email Fill Sources", "Needs Review", "SEO Issues", "Observation",
+                                   "Name Source", "Email Source", "Observation Source",
+                                   "Site Content", "Site Content Source", "Region Source",
+                                   "Business Type Source", "SEO Source"}
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name="Leads")
@@ -796,8 +1114,15 @@ def to_xlsx(df):
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
         for i, col in enumerate(df.columns, start=1):
-            longest = max([len(str(col))] + [len(str(v)) for v in df[col].head(300)])
-            ws.column_dimensions[get_column_letter(i)].width = min(max(12, longest + 2), 55)
+            letter = get_column_letter(i)
+            if col in wide:
+                ws.column_dimensions[letter].width = 60 if col in TEMPLATE_LABELS else 42
+                for row in ws.iter_rows(min_row=2, min_col=i, max_col=i):
+                    for c in row:
+                        c.alignment = Alignment(wrap_text=True, vertical="top")
+            else:
+                longest = max([len(str(col))] + [len(str(v)) for v in df[col].head(300)])
+                ws.column_dimensions[letter].width = min(max(12, longest + 2), 40)
     return buf.getvalue()
 
 
@@ -805,25 +1130,33 @@ def to_pdf(df):
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.styles import ParagraphStyle
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-    wanted = [("Business Name", 150), ("Business Type", 90), ("Working Region", 90),
-              ("Owner Full Name", 100), ("Email", 150), ("Website URL", 150), ("SEO Score", 40)]
-    cols = [(c, w) for c, w in wanted if c in df.columns]
     navy, cream, gold = colors.HexColor(NAVY), colors.HexColor(CREAM), colors.HexColor(GOLD)
-
+    grey = colors.HexColor("#5B6B80")
     cell = ParagraphStyle("cell", fontName="Helvetica", fontSize=7.5, leading=9.5, textColor=navy)
     head = ParagraphStyle("head", fontName="Helvetica-Bold", fontSize=8, leading=10, textColor=cream)
     title = ParagraphStyle("title", fontName="Helvetica-Bold", fontSize=18, leading=22, textColor=navy)
     sub = ParagraphStyle("sub", fontName="Helvetica", fontSize=9, leading=12, textColor=gold)
+    h2 = ParagraphStyle("h2", fontName="Helvetica-Bold", fontSize=14, leading=18, textColor=navy)
+    lab = ParagraphStyle("lab", fontName="Helvetica-Bold", fontSize=8, leading=11, textColor=gold)
+    body = ParagraphStyle("body", fontName="Helvetica", fontSize=8.5, leading=11.5, textColor=navy)
+    small = ParagraphStyle("small", fontName="Helvetica-Oblique", fontSize=7, leading=9, textColor=grey)
 
-    data = [[Paragraph(xml_escape(c), head) for c, _ in cols]]
+    def para(text, style):
+        return Paragraph(xml_escape(safe_cell(text)).replace("\n", "<br/>"), style)
+
+    wanted = [("Business Name", 150), ("Business Type", 90), ("Working Region", 90),
+              ("Owner Full Name", 100), ("Email", 150), ("Website URL", 150), ("SEO Score", 40)]
+    cols = [(c, w) for c, w in wanted if c in df.columns]
+
+    data = [[para(c, head) for c, _ in cols]]
     for _, row in df.iterrows():
-        data.append([Paragraph(xml_escape(safe_cell(row[c])), cell) for c, _ in cols])
+        data.append([para(row[c], cell) for c, _ in cols])
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=24, rightMargin=24,
-                            topMargin=28, bottomMargin=28, title="Lead list")
+                            topMargin=28, bottomMargin=28, title=f"{BRAND} lead list")
     table = Table(data, colWidths=[w for _, w in cols], repeatRows=1)
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), navy),
@@ -833,11 +1166,40 @@ def to_pdf(df):
         ("TOPPADDING", (0, 0), (-1, -1), 5),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
     ]))
-    doc.build([
-        Paragraph("Lead list", title),
-        Paragraph(f"{len(df)} businesses · prepared {datetime.now():%d %B %Y}", sub),
-        Spacer(1, 12), table,
-    ])
+    story = [Paragraph(f"{xml_escape(BRAND)} · Lead list", title),
+             Paragraph(f"{len(df)} businesses · prepared {datetime.now():%d %B %Y} · "
+                       f"{xml_escape(BRAND_SITE)}", sub),
+             Spacer(1, 12), table]
+
+    email_cols = [c for c in TEMPLATE_LABELS if c in df.columns]
+    has_obs = "Observation" in df.columns
+    if email_cols or has_obs:
+        story += [PageBreak(), Paragraph("Lead details", h2), Spacer(1, 6)]
+        for _, row in df.iterrows():
+            parts = [[Paragraph(
+                xml_escape(f"{safe_cell(row.get('Business Name'))}  ·  {safe_cell(row.get('Working Region'))}"
+                           f"  ·  {safe_cell(row.get('Email'))}"), head)]]
+            if has_obs and safe_cell(row.get("Observation")):
+                parts.append([Paragraph("OBSERVATION", lab)])
+                parts.append([para(row["Observation"], body)])
+                if safe_cell(row.get("Observation Source")):
+                    parts.append([para("Source: " + row["Observation Source"], small)])
+            for c in email_cols:
+                parts.append([Paragraph(xml_escape(c.upper()), lab)])
+                parts.append([para(row[c], body)])
+            for key, label in (("Email Fill Sources", "Where the details came from"),
+                               ("Needs Review", "Needs review")):
+                if key in df.columns and safe_cell(row.get(key)):
+                    parts.append([para(f"{label}: {row[key]}", small)])
+            t = Table(parts, colWidths=[794])
+            t.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), navy),
+                ("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor("#D9CFBA")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8), ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ]))
+            story += [t, Spacer(1, 10)]
+    doc.build(story)
     return buf.getvalue()
 
 
@@ -865,6 +1227,49 @@ def push_to_sheets(df, sheet_url):
 
 
 # =====================================================================
+# LOGOS (simple inline icons)
+# =====================================================================
+def _svg_img(svg, size=28):
+    b64 = base64.b64encode(svg.encode()).decode()
+    return f'<img src="data:image/svg+xml;base64,{b64}" width="{size}" height="{size}" alt=""/>'
+
+
+_PAGE = '<path d="M6 2h10l6 6v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" fill="{c}"/>' \
+        '<path d="M16 2l6 6h-4a2 2 0 0 1-2-2z" fill="{c2}"/>'
+
+LOGOS = {
+    "CSV": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26">'
+           + _PAGE.format(c="#2E7D5B", c2="#8CC5AB")
+           + '<text x="13" y="20" text-anchor="middle" font-family="Arial" font-size="6.5" '
+             'font-weight="700" fill="#fff">CSV</text></svg>',
+    "Excel": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26">'
+             '<rect x="2" y="2" width="22" height="22" rx="4" fill="#1D6F42"/>'
+             '<path d="M8 8l10 10M18 8L8 18" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg>',
+    "Google Sheets": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26">'
+                     + _PAGE.format(c="#0F9D58", c2="#87CEAC")
+                     + '<rect x="8" y="12" width="10" height="8" fill="#fff"/>'
+                       '<path d="M8 14.7h10M8 17.3h10M12.2 12v8" stroke="#0F9D58" stroke-width="1"/></svg>',
+    "PDF": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26">'
+           + _PAGE.format(c="#E2231A", c2="#F5A19D")
+           + '<text x="13" y="20" text-anchor="middle" font-family="Arial" font-size="6.5" '
+             'font-weight="700" fill="#fff">PDF</text></svg>',
+    "JSON": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26">'
+            '<rect x="2" y="2" width="22" height="22" rx="5" fill="#2B2B2B"/>'
+            '<text x="13" y="18" text-anchor="middle" font-family="Arial" font-size="12" '
+            'font-weight="700" fill="#F5C542">{ }</text></svg>',
+    "Copy": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26">'
+            '<rect x="4" y="5" width="16" height="19" rx="3" fill="#0B1F3A"/>'
+            '<rect x="8" y="2" width="8" height="5" rx="2" fill="#B8924A"/>'
+            '<path d="M8 12h8M8 15.5h8M8 19h5" stroke="#F7F2E8" stroke-width="1.4" '
+            'stroke-linecap="round"/></svg>',
+}
+BRAND_LOGO = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44">'
+              '<circle cx="22" cy="22" r="20" fill="none" stroke="#B8924A" stroke-width="1.6"/>'
+              '<text x="22" y="30" text-anchor="middle" font-family="Georgia, serif" font-size="23" '
+              'font-weight="700" fill="#F7F2E8">B</text></svg>')
+
+
+# =====================================================================
 # DESIGN
 # =====================================================================
 CSS = """
@@ -879,7 +1284,7 @@ html, body, .stApp, .stApp p, .stApp label, .stApp input, .stApp textarea, .stAp
 [data-testid="stIconMaterial"], .material-symbols-rounded, .material-icons {
         font-family: 'Material Symbols Rounded', 'Material Icons' !important; }
 .stApp { background: var(--cream); color: var(--navy); }
-.block-container { max-width: 1180px; padding-top: 1.6rem; padding-bottom: 4rem; }
+.block-container { max-width: 1180px; padding-top: 1.6rem; padding-bottom: 3rem; }
 header[data-testid="stHeader"] { background: transparent; }
 footer { visibility: hidden; }
 
@@ -887,15 +1292,23 @@ h1, h2, h3, h4 { font-family: 'Fraunces', Georgia, serif !important; color: var(
                  letter-spacing: -0.01em; font-weight: 500; }
 
 .hero { background: linear-gradient(135deg, #0B1F3A 0%, #14304F 100%);
-        border-radius: 22px; padding: 46px 52px; margin-bottom: 34px;
+        border-radius: 22px; padding: 34px 52px 46px 52px; margin-bottom: 34px;
         box-shadow: 0 18px 40px rgba(11,31,58,.18); position: relative; overflow: hidden; }
-.hero:after { content:""; position:absolute; right:-80px; top:-80px; width:260px; height:260px;
+.hero:after { content:""; position:absolute; right:-80px; bottom:-120px; width:300px; height:300px;
               border-radius:50%; border:1px solid rgba(184,146,74,.45); }
+.hero .bar { display:flex; align-items:center; justify-content:space-between; gap:20px;
+             margin-bottom: 38px; flex-wrap: wrap; }
+.hero .brand { display:flex; align-items:center; gap:12px; }
+.hero .brand .wm { color: var(--cream); font-family:'Fraunces',serif; font-size: 19px;
+                   letter-spacing: .18em; text-transform: uppercase; font-weight: 500; }
+.hero .links { display:flex; gap: 22px; font-size: 13.5px; }
+.hero .links a { color: #E6D3A8 !important; text-decoration: none; border-bottom: 1px solid rgba(230,211,168,.35); }
+.hero .links a:hover { color: #fff !important; border-color: #fff; }
 .hero .eyebrow { color: var(--gold); font-size: 12px; letter-spacing: .22em; font-weight: 600;
                  text-transform: uppercase; margin-bottom: 14px; }
-.hero h1 { font-family:'Fraunces',serif !important; color: var(--cream) !important; font-size: 46px;
-           line-height: 1.08; margin: 0 0 14px 0; font-weight: 500; }
-.hero p { color: #D9D2C0; font-size: 16px; max-width: 640px; line-height: 1.6; margin: 0; }
+.hero h1 { font-family:'Fraunces',serif !important; color: var(--cream) !important; font-size: 44px;
+           line-height: 1.1; margin: 0 0 14px 0; font-weight: 500; }
+.hero p { color: #D9D2C0; font-size: 16px; max-width: 660px; line-height: 1.6; margin: 0; }
 
 .sec { display:flex; align-items:baseline; gap:16px; margin: 42px 0 14px 0;
        border-bottom: 1px solid var(--line); padding-bottom: 12px; }
@@ -909,7 +1322,7 @@ h1, h2, h3, h4 { font-family: 'Fraunces', Georgia, serif !important; color: var(
 
 .stButton > button, .stDownloadButton > button, .stLinkButton > a {
         background: var(--navy) !important; color: var(--cream) !important; border: 1px solid var(--navy) !important;
-        border-radius: 12px !important; padding: .72rem 1.5rem !important; font-weight: 600 !important;
+        border-radius: 12px !important; padding: .7rem 1.4rem !important; font-weight: 600 !important;
         letter-spacing: .01em; transition: all .18s ease; box-shadow: 0 6px 16px rgba(11,31,58,.16); }
 .stButton > button:hover, .stDownloadButton > button:hover, .stLinkButton > a:hover {
         background: var(--gold) !important; border-color: var(--gold) !important; color: var(--navy) !important;
@@ -923,11 +1336,25 @@ h1, h2, h3, h4 { font-family: 'Fraunces', Georgia, serif !important; color: var(
 [data-testid="stMetricValue"] { font-family: 'Fraunces', serif; color: var(--navy); font-weight: 500; }
 
 [data-testid="stExpander"] { background: #FBF8F1; border: 1px solid var(--line); border-radius: 14px; }
-[data-baseweb="select"] > div, .stTextInput input { background: #FBF8F1 !important;
+[data-baseweb="select"] > div, .stTextInput input, .stTextArea textarea { background: #FBF8F1 !important;
         border-color: var(--line) !important; border-radius: 10px !important; }
 [data-testid="stDataFrame"] { border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
 .stAlert { border-radius: 12px; }
 .note { color: var(--muted); font-size: 13px; line-height: 1.6; }
+.chips { color: var(--navy); font-size: 14px; background:#FBF8F1; border:1px solid var(--line);
+         border-radius: 12px; padding: 12px 16px; margin-top: 12px; }
+.chips b { color: var(--gold); letter-spacing:.06em; font-size: 12px; text-transform: uppercase; margin-right: 10px; }
+
+.xcard { display:flex; align-items:center; gap:12px; background:#FBF8F1; border:1px solid var(--line);
+         border-radius: 14px 14px 0 0; padding: 14px 16px; margin-top: 10px; }
+.xcard .xn { font-weight:600; font-size:15px; color: var(--navy); }
+.xcard .xs { font-size:12px; color: var(--muted); }
+.xbody { border:1px solid var(--line); border-top: none; border-radius: 0 0 14px 14px;
+         background:#FBF8F1; padding: 4px 16px 16px 16px; margin-bottom: 8px; }
+
+.foot { text-align:center; color: var(--muted); font-size: 13px; margin-top: 56px; padding-top: 22px;
+        border-top: 1px solid var(--line); }
+.foot a { color: var(--navy) !important; text-decoration: none; border-bottom: 1px solid var(--gold); }
 </style>
 """
 
@@ -938,17 +1365,95 @@ def section(num, title, sub=""):
         f'<span class="sub">{sub}</span></div>', unsafe_allow_html=True)
 
 
+def export_card(logo_key, name, sub):
+    st.markdown(f'<div class="xcard">{_svg_img(LOGOS[logo_key], 30)}'
+                f'<div><div class="xn">{name}</div><div class="xs">{sub}</div></div></div>',
+                unsafe_allow_html=True)
+
+
+# =====================================================================
+# TEMPLATE POP-UP
+# =====================================================================
+def _templates():
+    if "templates" not in st.session_state:
+        st.session_state["templates"] = ["", "", "", ""]
+    return st.session_state["templates"]
+
+
+def _save_current(step):
+    st.session_state["templates"][step] = st.session_state.get(f"tpl_input_{step}", "")
+
+
+@st.dialog("Your email templates", width="large")
+def template_dialog():
+    templates = _templates()
+    step = st.session_state.get("tpl_step", 0)
+    key = f"tpl_input_{step}"
+    if key not in st.session_state:
+        st.session_state[key] = templates[step]
+
+    st.progress((step + 1) / 4, text=f"Step {step + 1} of 4")
+    st.markdown(f"### Enter your {TEMPLATE_LABELS[step].lower()}")
+    st.caption("Paste your email here, with the subject line if you like. Anything inside { } is filled in "
+               "for each business. Text without curly brackets is never changed. "
+               "Leave a step empty if you don’t need it.")
+    st.text_area("Template", key=key, height=280, label_visibility="collapsed",
+                 placeholder="Hi {name},\n\n{observation}\n\n...")
+    with st.expander("Placeholders you can use"):
+        st.markdown(
+            "`{name}` `{first name}` `{full name}` `{last name}` (becomes “there” if no owner name is found)  \n"
+            "`{business name}` `{business type}` `{region}` `{website}` `{email}`  \n"
+            "`{seo score}` `{seo rating}` `{seo issues}` `{observation}` `{site content}` "
+            "`{site title}` `{meta description}`  \n"
+            "`{my name}` `{agency}` `{my website}` `{my email}` (from “Your details” in Advanced settings)  \n"
+            "Any column in your uploaded sheet also works, for example `{phone}`.")
+
+    c1, c2, c3 = st.columns([1, 1.4, 1])
+    if c1.button("Back", disabled=step == 0, key=f"tpl_back_{step}"):
+        _save_current(step)
+        st.session_state["tpl_step"] = step - 1
+        st.rerun(scope="fragment")
+    if c2.button("Skip (leads only)", key=f"tpl_skip_{step}"):
+        st.session_state["templates"] = ["", "", "", ""]
+        st.session_state["tpl_decided"] = True
+        if st.session_state.pop("tpl_start_after", False):
+            st.session_state["start_requested"] = True
+        st.rerun()
+    if c3.button("Next" if step < 3 else "Finish", key=f"tpl_next_{step}"):
+        _save_current(step)
+        if step < 3:
+            st.session_state["tpl_step"] = step + 1
+            st.rerun(scope="fragment")
+        else:
+            st.session_state["tpl_decided"] = True
+            if st.session_state.pop("tpl_start_after", False):
+                st.session_state["start_requested"] = True
+            st.rerun()
+
+
+def open_template_dialog(start_after):
+    st.session_state["tpl_step"] = 0
+    st.session_state["tpl_start_after"] = start_after
+    for i, t in enumerate(_templates()):
+        st.session_state[f"tpl_input_{i}"] = t
+    template_dialog()
+
+
 # =====================================================================
 # APP
 # =====================================================================
-st.set_page_config(page_title="Lead Intelligence", page_icon="📇", layout="wide")
+st.set_page_config(page_title=f"{BRAND} · Leads & Email Generation Tool", page_icon="📈", layout="wide")
 st.markdown(CSS, unsafe_allow_html=True)
 st.markdown(
-    '<div class="hero"><div class="eyebrow">Lead Intelligence</div>'
-    '<h1>Turn a scraped list into<br>ready-to-contact leads.</h1>'
-    '<p>Upload your sheets. We find the email and owner, identify the business type and region, '
-    'score each homepage for SEO, remove repeats, and hand you a clean list in the format you need.</p>'
-    '</div>', unsafe_allow_html=True)
+    '<div class="hero"><div class="bar"><div class="brand">' + _svg_img(BRAND_LOGO, 44)
+    + f'<span class="wm">{BRAND}</span></div><div class="links">'
+      f'<a href="{BRAND_SITE}" target="_blank">bhaiseo.com</a>'
+      f'<a href="mailto:{BRAND_EMAIL}">{BRAND_EMAIL}</a></div></div>'
+      f'<div class="eyebrow">{BRAND} · Lead Intelligence</div>'
+      '<h1>Bhai SEO Leads &amp; Email<br>Generation Tool</h1>'
+      '<p>Upload your scraped sheets. We find each business’s email and owner, score its homepage, '
+      'spot a real observation, and write your emails from your own templates, with the source of '
+      'every detail so you can double-check it.</p></div>', unsafe_allow_html=True)
 
 section("01", "Upload", "CSV or Excel · several files at once")
 files = st.file_uploader("Upload your sheets", type=["csv", "xlsx", "xls"],
@@ -968,6 +1473,14 @@ with st.expander("Advanced settings"):
         help="Adds Google's mobile performance and SEO scores. Roughly 10 extra minutes per 200 leads.")
     psi_key = st.text_input("Google PageSpeed API key (optional)", type="password",
                             help="Free from Google Cloud. Without a key, Google limits how many checks you can run.")
+    st.markdown("**Your details** (used for `{my name}`, `{agency}`, `{my website}`, `{my email}` in templates)")
+    d1, d2 = st.columns(2)
+    sender = {
+        "name": d1.text_input("Your name", value=""),
+        "agency": d2.text_input("Agency name", value=BRAND),
+        "website": d1.text_input("Your website", value=BRAND_SITE),
+        "email": d2.text_input("Your email", value=BRAND_EMAIL),
+    }
 
 if files:
     frames, read_errors = [], []
@@ -1011,6 +1524,7 @@ if files:
                 "_cat": raw[col_cat].astype(str) if col_cat != none_opt else "",
                 "_addr": raw[col_addr].astype(str) if col_addr != none_opt else "",
             })
+            work["_row"] = raw.index
             work = work[(work["Business Name"] != "") | (work["Website URL"] != "")]
             work["_key"] = [dedupe_key(n, u) for n, u in zip(work["Business Name"], work["Website URL"])]
             before = len(work)
@@ -1019,7 +1533,28 @@ if files:
             work = work.reset_index(drop=True)
 
             section("03", "Process", f"{len(work)} unique businesses · {removed_pre} repeats removed")
-            if st.button("Start processing"):
+            b1, b2, _sp = st.columns([1, 1, 2])
+            start_clicked = b1.button("Start processing")
+            tpl_clicked = b2.button("✉  Email templates")
+            tpl = _templates()
+            if st.session_state.get("tpl_decided"):
+                chip = template_status_line(tpl) if any(t.strip() for t in tpl) else "Skipped: leads only"
+            else:
+                chip = "Not set yet. You’ll be asked when you click Start (you can skip)."
+            st.markdown(f'<div class="chips"><b>Email templates</b>{chip}</div>', unsafe_allow_html=True)
+
+            should_start = False
+            if tpl_clicked:
+                open_template_dialog(start_after=False)
+            elif start_clicked:
+                if st.session_state.get("tpl_decided"):
+                    should_start = True
+                else:
+                    open_template_dialog(start_after=True)
+            if st.session_state.pop("start_requested", False):
+                should_start = True
+
+            if should_start:
                 total = len(work)
                 results = {}
                 progress = st.progress(0.0, text="Starting...")
@@ -1038,17 +1573,12 @@ if files:
                         progress.progress(n / total, text=f"{n} of {total} businesses done")
                 progress.empty()
 
-                out_cols = ["Owner Full Name", "Owner First Name", "Owner Last Name", "Email",
-                            "Email Check", "Business Type", "Working Region", "Other Regions",
-                            "SEO Score", "SEO Rating", "SEO Issues", "PageSpeed Performance",
-                            "PageSpeed SEO", "Name Source Page", "Email Source Page",
-                            "Skipped Emails", "Status"]
-                for c in out_cols:
+                for c in LEAD_COLS:
                     work[c] = [results.get(i, {}).get(c, None) for i in range(len(work))]
-                for c in out_cols:
-                    if c not in ("SEO Score", "PageSpeed Performance", "PageSpeed SEO"):
+                for c in LEAD_COLS:
+                    if c not in NUMERIC_COLS:
                         work[c] = work[c].fillna("")
-                for c in ("SEO Score", "PageSpeed Performance", "PageSpeed SEO"):
+                for c in NUMERIC_COLS:
                     work[c] = pd.to_numeric(work[c], errors="coerce")
 
                 before2 = len(work)
@@ -1058,24 +1588,29 @@ if files:
 
                 has_site = work["Website URL"].str.strip() != ""
                 has_email = work["Email"] != ""
-                if drop_unreachable:
-                    keep = has_site & has_email
-                else:
-                    keep = pd.Series(True, index=work.index)
-                kept = work[keep].drop(columns=["_cat", "_addr", "_key"]).reset_index(drop=True)
-                dropped = work[~keep].drop(columns=["_cat", "_addr", "_key"]).reset_index(drop=True)
+                keep = (has_site & has_email) if drop_unreachable else pd.Series(True, index=work.index)
+                kept_full = work[keep].reset_index(drop=True)
+                dropped = work[~keep].reset_index(drop=True)
 
-                st.session_state["results"] = kept
-                st.session_state["removed"] = dropped
+                extras = [raw.loc[r].to_dict() for r in kept_full["_row"]]
+                hidden = ["_cat", "_addr", "_key", "_row"]
+                st.session_state["results"] = kept_full.drop(columns=hidden)
+                st.session_state["extras"] = extras
+                st.session_state["removed"] = dropped.drop(columns=hidden)
                 st.session_state["stats"] = {
                     "uploaded": before, "dupes": removed_pre + removed_post, "noemail": len(dropped),
                 }
                 st.rerun()
 
 if "results" in st.session_state:
-    df = st.session_state["results"]
+    base_df = st.session_state["results"]
+    extras_list = st.session_state.get("extras", [])
     dropped = st.session_state["removed"]
     stats = st.session_state["stats"]
+    templates = _templates()
+    df = attach_emails(base_df, extras_list, templates, sender)
+    df["_pos"] = range(len(df))
+    email_cols = [c for c in TEMPLATE_LABELS if c in df.columns]
 
     section("04", "Your leads", "Filter, review and export")
 
@@ -1094,23 +1629,26 @@ if "results" in st.session_state:
     pick_types = f1.multiselect("Business type", types, default=types)
     pick_regions = f2.multiselect("Working region (empty = all)", regions)
     pick_ratings = f3.multiselect("SEO rating (empty = all)", ratings)
-    show_details = st.checkbox("Show source pages and checks (to verify results)")
+    show_details = st.checkbox("Show sources and checks (to verify results)")
 
-    view = df[df["Business Type"].isin(pick_types)]
+    mask = df["Business Type"].isin(pick_types)
     if pick_regions:
-        view = view[view["Working Region"].isin(pick_regions)]
+        mask &= df["Working Region"].isin(pick_regions)
     if pick_ratings:
-        view = view[view["SEO Rating"].isin(pick_ratings)]
+        mask &= df["SEO Rating"].isin(pick_ratings)
+    full_view = df[mask].reset_index(drop=True)
 
     main_cols = ["Business Name", "Business Type", "Working Region", "Owner Full Name",
                  "Owner First Name", "Owner Last Name", "Email", "Website URL",
-                 "SEO Score", "SEO Rating", "SEO Issues"]
-    detail_cols = ["Email Check", "Other Regions", "Name Source Page", "Email Source Page",
-                   "Skipped Emails", "Status"]
+                 "SEO Score", "SEO Rating", "SEO Issues", "Observation"]
+    source_cols = ["Name Source", "Email Source", "Email Check", "Business Type Source",
+                   "Region Source", "SEO Source", "Observation Source", "Site Content",
+                   "Site Content Source", "Other Regions", "Skipped Emails", "Status"]
     if df["PageSpeed Performance"].notna().any():
-        detail_cols = ["PageSpeed Performance", "PageSpeed SEO"] + detail_cols
-    show_cols = main_cols + (detail_cols if show_details else [])
-    view = view[show_cols].reset_index(drop=True)
+        source_cols = ["PageSpeed Performance", "PageSpeed SEO"] + source_cols
+    review_cols = [c for c in ["Email Fill Sources", "Needs Review"] if c in df.columns]
+    show_cols = main_cols + (source_cols + review_cols if show_details else [])
+    view = full_view[show_cols]
 
     st.dataframe(
         view, hide_index=True,
@@ -1121,9 +1659,10 @@ if "results" in st.session_state:
                 "SEO Score", min_value=0, max_value=100, format="%d"),
         })
     st.markdown(
-        f'<div class="note">Showing {len(view)} of {len(df)} leads. SEO score is a 100-point check of '
-        'each homepage (title, description, headings, mobile tag, schema, speed and more). '
-        'It is a guide, not a ranking. No lead is removed for a good score.</div>',
+        f'<div class="note">Showing {len(view)} of {len(df)} leads. The SEO score is a 100-point check of '
+        'each homepage (title, description, headings, mobile tag, schema, speed and more). It is a guide, '
+        'not a ranking. The observation is a real finding from the homepage, and its source page and '
+        'section are listed under “Show sources and checks”. No lead is removed for a good score.</div>',
         unsafe_allow_html=True)
 
     if len(dropped):
@@ -1135,31 +1674,93 @@ if "results" in st.session_state:
                         "so open those by hand if you want them.")
             st.dataframe(dropped[["Business Name", "Website URL", "Status"]], hide_index=True)
 
-    section("05", "Export", "Choose a format")
-    fmt = st.selectbox("Export format",
-                       ["CSV", "Excel (.xlsx)", "Google Sheets", "PDF", "JSON",
-                        "Copy & paste (tab-separated)"], label_visibility="collapsed")
+    # ------------------------------------------------------------------ emails
+    section("05", "Emails", "Written from your templates")
+    e1, e2 = st.columns([1, 3])
+    if e1.button("✉  Add or edit templates", key="edit_templates_results"):
+        open_template_dialog(start_after=False)
+    e2.markdown(f'<div class="chips" style="margin-top:0"><b>Templates</b>'
+                f'{template_status_line(templates) if any(t.strip() for t in templates) else "None added. Leads only."}'
+                '</div>', unsafe_allow_html=True)
+
+    if email_cols and len(full_view):
+        need = int((full_view["Needs Review"] != "").sum())
+        st.markdown(f'<div class="note">{len(full_view)} leads have emails written. '
+                    f'{need} need a quick review (a detail the template asked for was not found). '
+                    'Only text inside { } was changed.</div>', unsafe_allow_html=True)
+        names = [f"{i + 1}. {n}" for i, n in enumerate(full_view["Business Name"])]
+        pick = st.selectbox("Preview a lead", names)
+        i = names.index(pick)
+        row = full_view.iloc[i]
+        pos = int(row["_pos"])
+        ext = extras_list[pos] if pos < len(extras_list) else {}
+        for lab in email_cols:
+            st.markdown(f"**{lab}**")
+            try:
+                st.code(row[lab], language=None, wrap_lines=True)
+            except TypeError:
+                st.code(row[lab], language=None)
+        st.markdown("**Where each detail came from**")
+        st.dataframe(fill_table(row.to_dict(), ext, templates, sender), hide_index=True)
+        if row["Needs Review"]:
+            st.warning(row["Needs Review"])
+    elif not email_cols:
+        st.markdown('<div class="note">Click “Add or edit templates” to write emails for these leads. '
+                    'Your leads stay exactly as they are.</div>', unsafe_allow_html=True)
+
+    # ------------------------------------------------------------------ export
+    section("06", "Export", "Choose a format")
+    include_sources = st.checkbox("Include sources and checks in the export", value=True)
+    export_cols = main_cols + email_cols
+    if email_cols:
+        export_cols += ["Needs Review"]
+    if include_sources:
+        export_cols += source_cols + [c for c in ["Email Fill Sources"] if c in df.columns]
+    export_cols = list(dict.fromkeys(export_cols))
+    export_df = full_view[export_cols].copy()
+    clean = export_df.apply(lambda col: col.map(safe_cell))
     stamp = f"{datetime.now():%Y-%m-%d}"
-    export_df = view.copy()
-    if fmt == "CSV":
-        csv_df = export_df.apply(lambda col: col.map(safe_cell))
-        st.download_button("Download CSV", csv_df.to_csv(index=False).encode("utf-8-sig"),
-                           file_name=f"leads_{stamp}.csv", mime="text/csv")
-    elif fmt.startswith("Excel"):
-        st.download_button("Download Excel file", to_xlsx(export_df.apply(lambda c: c.map(safe_cell))),
-                           file_name=f"leads_{stamp}.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    elif fmt == "PDF":
-        st.download_button("Download PDF", to_pdf(export_df), file_name=f"leads_{stamp}.pdf",
-                           mime="application/pdf")
-        st.markdown('<div class="note">The PDF shows the main columns only. Use CSV or Excel for the full data.</div>',
-                    unsafe_allow_html=True)
-    elif fmt == "JSON":
-        st.download_button("Download JSON",
-                           export_df.where(export_df.notna(), None).to_json(orient="records", indent=2, force_ascii=False),
-                           file_name=f"leads_{stamp}.json", mime="application/json")
-    elif fmt == "Google Sheets":
-        if sheets_configured():
+    XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    r1 = st.columns(3)
+    with r1[0]:
+        export_card("CSV", "CSV", "Opens anywhere")
+        st.download_button("Download CSV", clean.to_csv(index=False).encode("utf-8-sig"),
+                           file_name=f"bhai-seo-leads_{stamp}.csv", mime="text/csv", key="dl_csv")
+    with r1[1]:
+        export_card("Excel", "Excel", "Formatted workbook")
+        st.download_button("Download Excel", to_xlsx(clean), file_name=f"bhai-seo-leads_{stamp}.xlsx",
+                           mime=XLSX_MIME, key="dl_xlsx")
+    with r1[2]:
+        export_card("Google Sheets", "Google Sheets", "Import in 3 clicks")
+        st.download_button("Download for Sheets", to_xlsx(clean),
+                           file_name=f"bhai-seo-leads-for-sheets_{stamp}.xlsx", mime=XLSX_MIME,
+                           key="dl_sheets")
+        st.link_button("Open a blank Google Sheet", "https://sheets.new")
+    r2 = st.columns(3)
+    with r2[0]:
+        export_card("PDF", "PDF", "Table + email pages")
+        st.download_button("Download PDF", to_pdf(export_df), file_name=f"bhai-seo-leads_{stamp}.pdf",
+                           mime="application/pdf", key="dl_pdf")
+    with r2[1]:
+        export_card("JSON", "JSON", "For developers and tools")
+        st.download_button(
+            "Download JSON",
+            export_df.where(export_df.notna(), None).to_json(orient="records", indent=2, force_ascii=False),
+            file_name=f"bhai-seo-leads_{stamp}.json", mime="application/json", key="dl_json")
+    with r2[2]:
+        export_card("Copy", "Copy & paste", "Straight into Sheets or Excel")
+        show_copy = st.toggle("Show copy box", key="show_copy")
+
+    st.markdown('<div class="note">Google Sheets: download the file, open a blank Google Sheet, then choose '
+                'File, Import, Upload.</div>', unsafe_allow_html=True)
+    if show_copy:
+        tsv = clean.to_csv(sep="\t", index=False)
+        st.code(tsv, language=None)
+        st.markdown('<div class="note">Use the copy icon at the top right of the box, then paste into '
+                    'Google Sheets or Excel.</div>', unsafe_allow_html=True)
+    if sheets_configured():
+        with st.expander("One-click send to Google Sheets"):
             sheet_url = st.text_input("Paste the link of your Google Sheet",
                                       placeholder="https://docs.google.com/spreadsheets/d/...")
             if st.button("Send to Google Sheets"):
@@ -1167,31 +1768,18 @@ if "results" in st.session_state:
                     st.warning("Paste your Google Sheet link first.")
                 else:
                     try:
-                        link, tab = push_to_sheets(export_df, sheet_url.strip())
+                        link, tab = push_to_sheets(clean, sheet_url.strip())
                         st.success(f"Sent. A new tab called “{tab}” was added.")
                         st.markdown(f"[Open the sheet]({link})")
                     except Exception as e:
                         st.error(f"Could not send to Google Sheets: {e}")
-            st.markdown('<div class="note">Or use the manual route below.</div>', unsafe_allow_html=True)
-        st.markdown(
-            '<div class="note">Manual route: 1) download the file, 2) open a blank Google Sheet, '
-            '3) choose File, Import, Upload and select the file.</div>', unsafe_allow_html=True)
-        g1, g2 = st.columns([1, 1])
-        with g1:
-            st.download_button("Download file for Google Sheets",
-                               to_xlsx(export_df.apply(lambda c: c.map(safe_cell))),
-                               file_name=f"leads_{stamp}.xlsx",
-                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        with g2:
-            st.link_button("Open a blank Google Sheet", "https://sheets.new")
-    else:
-        tsv = export_df.apply(lambda col: col.map(safe_cell)).to_csv(sep="\t", index=False)
-        st.code(tsv, language=None)
-        st.markdown('<div class="note">Use the copy icon at the top right of the box, then paste into '
-                    'Google Sheets or Excel.</div>', unsafe_allow_html=True)
 
     st.write("")
     if st.button("Clear results and start over"):
-        for k in ("results", "removed", "stats"):
+        for k in ("results", "removed", "stats", "extras"):
             st.session_state.pop(k, None)
         st.rerun()
+
+st.markdown(
+    f'<div class="foot">{BRAND} · <a href="{BRAND_SITE}" target="_blank">bhaiseo.com</a> · '
+    f'<a href="mailto:{BRAND_EMAIL}">{BRAND_EMAIL}</a></div>', unsafe_allow_html=True)
