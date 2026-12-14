@@ -11,6 +11,7 @@ import base64
 import io
 import json
 import re
+import zlib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -607,59 +608,287 @@ def _short(text, n=70):
 
 GENERIC_TITLES = {"home", "homepage", "home page", "welcome", "untitled", "index",
                   "just another wordpress site", "default"}
+GENERIC_H1 = ("welcome", "home", "homepage", "hello", "untitled")
+
+# trade -> (words that show up in service-page URLs, how a customer would search for it)
+TRADE = {
+    "Roofing": (["roof", "leak", "restor", "colorbond", "slate", "tile"], "roof repairs"),
+    "Plumbing": (["plumb", "drain", "hot water", "gas", "leak", "blocked"], "plumber"),
+    "Electrical": (["electric", "wiring", "switchboard", "lighting", "power"], "electrician"),
+    "Gutters & Downpipes": (["gutter", "downpipe", "fascia", "leaf"], "gutter repairs"),
+    "Air Conditioning & HVAC": (["air con", "aircon", "air conditioning", "hvac", "heating",
+                                 "cooling", "ducted"], "air conditioning"),
+    "Solar": (["solar", "battery", "inverter"], "solar installation"),
+    "Building & Construction": (["build", "renovat", "extension", "construct"], "builder"),
+    "Painting": (["paint"], "painter"),
+    "Cleaning": (["clean", "wash"], "cleaning"),
+    "Landscaping & Fencing": (["landscap", "garden", "fenc", "paving"], "landscaping"),
+    "Pest Control": (["pest", "termite"], "pest control"),
+    "Flooring & Tiling": (["floor", "tiling", "tile"], "flooring"),
+    "Waterproofing": (["waterproof"], "waterproofing"),
+    "Insulation": (["insulat"], "insulation"),
+}
+LOCATION_SLUG_RE = re.compile(
+    r"service areas?|areas? (we )?(serv|cover)|we (serv|cover)|locations?|suburbs?|"
+    r"where we work|coverage")
+ASSET_RE = re.compile(r"\.(jpg|jpeg|png|gif|svg|webp|pdf|css|js|zip|xml)$")
 
 
-def build_observation(soup, final_url, elapsed, region):
-    """Picks the most specific real finding on the homepage. Returns (sentence, section)."""
+def region_aliases(region):
+    out = []
+    for canon, _country, aliases, _needs in REGIONS:
+        if canon == region:
+            out += aliases
+    return out
+
+
+def mentions_region(text, region):
+    t = (text or "").lower()
+    return any(re.search(r"\b" + re.escape(a) + r"\b", t) for a in region_aliases(region))
+
+
+def fetch_any(url, timeout):
+    """Plain text of any URL (used for sitemaps). Returns None on failure."""
+    for verify in (True, False):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=min(timeout, 8), verify=verify)
+            if r.status_code >= 400:
+                return None
+            return r.text[:2_000_000]
+        except requests.exceptions.SSLError:
+            continue
+        except Exception:
+            return None
+    return None
+
+
+def _locs(xml):
+    return re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", xml, flags=re.I)
+
+
+def get_sitemap(final_url, timeout):
+    """Returns (list_of_urls, sitemap_address). Empty if the site has no readable sitemap."""
+    p = urlparse(final_url)
+    root = f"{p.scheme}://{p.netloc}"
+    for path in ("/sitemap.xml", "/sitemap_index.xml", "/wp-sitemap.xml", "/sitemap-index.xml"):
+        txt = fetch_any(root + path, timeout)
+        if not txt or "<loc" not in txt.lower():
+            continue
+        locs = _locs(txt)
+        if not locs:
+            continue
+        subs = [u for u in locs if u.lower().split("?")[0].endswith(".xml")]
+        urls = [u for u in locs if u not in subs]
+        for sub in sorted(subs, key=lambda u: ("page" not in u.lower(), u))[:4]:
+            t2 = fetch_any(sub, timeout)
+            if t2:
+                urls += [u for u in _locs(t2) if not u.lower().split("?")[0].endswith(".xml")]
+        return urls[:600], root + path
+    return [], ""
+
+
+def _clean_path(url):
+    path = urlparse(url).path.rstrip("/").lower()
+    if not path or ASSET_RE.search(path):
+        return None
+    if re.search(r"/(tag|category|author|wp-content|feed)(/|$)", path):
+        return None
+    return path
+
+
+def internal_paths(pages):
+    """Paths of internal pages linked from the pages we opened. pages: [(url, soup, html)]."""
+    paths = set()
+    for page_url, soup, _raw in pages:
+        host = host_of(page_url)
+        for a in soup.find_all("a", href=True):
+            h = a["href"].strip()
+            if h.startswith(("mailto:", "tel:", "#", "javascript:")):
+                continue
+            full = urljoin(page_url, h).split("#")[0].split("?")[0]
+            if urlparse(full).netloc.lower().replace("www.", "") != host:
+                continue
+            path = _clean_path(full)
+            if path:
+                paths.add(path)
+    return paths
+
+
+def analyze_structure(link_paths, sitemap_urls, sitemap_src, region, btype, mention_text):
+    sm_paths = {p for p in (_clean_path(u) for u in sitemap_urls) if p}
+    paths = set(link_paths) | sm_paths
+    slugs = {p: re.sub(r"[-_/]+", " ", p) for p in paths}
+    aliases = region_aliases(region) if region else []
+    city = region.split(",")[0].strip().lower() if region else ""
+
+    loc = [p for p, sl in slugs.items()
+           if LOCATION_SLUG_RE.search(sl)
+           or any(re.search(r"\b" + re.escape(a) + r"\b", sl) for a in aliases)
+           or re.search(r"-in-[a-z]", p)]
+    groups = Counter()
+    for p in paths:
+        toks = p.split("/")[-1].split("-")
+        if len(toks) >= 3:
+            groups["-".join(toks[:2])] += 1
+    clustered = any(c >= 4 for c in groups.values())
+
+    kw = TRADE.get(btype, ([], ""))[0]
+    svc = [p for p, sl in slugs.items() if any(k in sl for k in kw)] if kw else None
+
+    text = (mention_text or "").lower()
+    mentioned = []
+    for a in aliases:
+        if a != city and re.search(r"\b" + re.escape(a) + r"\b", text):
+            mentioned.append(a)
+    mentioned = [a for a in mentioned if not any(a != b and a in b for b in mentioned)]
+    missing = [a for a in mentioned if not any(a in sl for sl in slugs.values())]
+
+    known = bool(sm_paths) or len(link_paths) >= 8
+    how = f"sitemap {sitemap_src}" if sm_paths else "homepage menu and links"
+    summary = (f"{len(paths)} pages found ({'sitemap' if sm_paths else 'homepage links'}); "
+               f"suburb or area pages: {len(loc) + (1 if clustered and not loc else 0)}; "
+               f"service pages: {len(svc) if svc is not None else 'n/a'}")
+    return {"known": known, "has_location": bool(loc) or clustered, "service_pages": svc,
+            "missing_places": [m.title() for m in missing[:2]], "pages": len(paths),
+            "sitemap_pages": len(sm_paths), "how": how, "summary": summary,
+            "sitemap_src": sitemap_src}
+
+
+def _pick(variants, seed):
+    return variants[seed % len(variants)]
+
+
+def build_observation(soup, final_url, elapsed, region, btype, struct, seed):
+    """Finds the strongest real weakness on the site. Returns (sentence, section, kind).
+    Every weakness is checked against what was actually found; the most serious one wins."""
     title = soup.title.string.strip() if soup.title and soup.title.string else ""
     md = soup.find("meta", attrs={"name": re.compile(r"^description$", re.I)})
     desc = (md.get("content") or "").strip() if md else ""
     h1s = soup.find_all("h1")
+    h1 = _short(h1s[0].get_text(" ", strip=True), 70) if h1s else ""
     imgs = soup.find_all("img")
     city = region.split(",")[0].strip() if region else ""
+    trade = TRADE.get(btype, ([], "your services"))[1]
     words = len(" ".join(t.get_text(" ", strip=True)
                          for t in soup.find_all(["p", "h1", "h2", "h3", "h4", "li"])).split())
+    cands = []  # (severity, kind, sentence, section)
 
     if final_url.startswith("http://"):
-        return ("Your website loads over http rather than https, so browsers can show a “Not secure” warning.",
-                "Homepage address (" + final_url + ")")
-    if not title:
-        return ("Your homepage has no title tag, so Google has to guess what to show in search results.",
-                "Homepage <title> tag (none found)")
-    if title.lower().strip() in GENERIC_TITLES or len(title) < 12:
-        return (f"Your homepage title is just “{_short(title)}”, so Google has little to show people "
-                "searching for you.", "Homepage <title> tag")
-    if not desc:
-        return ("Your homepage has no meta description, so Google picks the text shown under your listing.",
-                "Homepage <head> (meta description not found)")
-    if city and city.lower() not in title.lower():
-        return (f"Your homepage title (“{_short(title)}”) doesn’t mention {city}.",
-                "Homepage <title> tag")
+        cands.append((100, "Not on HTTPS", _pick([
+            "Your site loads over http rather than https, so Chrome shows a “Not secure” warning before anyone reads a word.",
+            "Your website isn’t on https, so visitors get a “Not secure” warning in the browser bar."], seed),
+            f"homepage address ({final_url})"))
+
+    if not soup.find("meta", attrs={"name": re.compile(r"^viewport$", re.I)}):
+        cands.append((95, "Not mobile-friendly", _pick([
+            f"Your homepage isn’t set up for phones, and most people searching for a {trade} are on mobile.",
+            "Your site doesn’t adapt to phone screens, which is where most local searches happen."], seed),
+            "homepage <head> (no viewport tag found)"))
+
+    if struct and struct["known"] and not struct["has_location"]:
+        miss = struct["missing_places"]
+        if miss:
+            names = " and ".join(miss)
+            one = len(miss) == 1
+            sentence = _pick([
+                f"Your homepage mentions {names}, but I couldn’t find a page for {'it' if one else 'either of them'}, "
+                "so those searches have nothing of yours to land on.",
+                f"{names} {'is' if one else 'are'} named on your homepage, but {'it has' if one else 'neither has'} "
+                "a page of its own, so Google has nothing to rank for the suburb."
+                if one else f"{names} are named on your homepage, but neither has a page of its own."], seed)
+        else:
+            sentence = _pick([
+                "I couldn’t find any suburb or service-area pages on your site, so your homepage has to win every local search on its own.",
+                (f"There are no suburb pages on your site, so a search like “{trade} {city}” depends on your homepage alone."
+                 if city else "There are no suburb pages on your site, so every local search depends on your homepage alone.")],
+                seed)
+        cands.append((90, "No suburb pages", sentence, struct["how"]))
+
+    if struct and struct["sitemap_pages"] and struct["sitemap_pages"] <= 6:
+        n = struct["sitemap_pages"]
+        cands.append((92 if n <= 4 else 85, "Thin site (few pages)", _pick([
+            f"Your sitemap lists only {n} pages, so there’s very little for Google to rank beyond the homepage.",
+            f"Your whole site is {n} pages, which gives Google very little to rank beyond the homepage."], seed),
+            f"sitemap ({struct['sitemap_src']})"))
+
+    if struct and struct["known"] and struct["service_pages"] is not None and not struct["service_pages"]:
+        cands.append((80, "No service pages", _pick([
+            "I couldn’t find separate pages for your individual services, so everything has to rank from one page.",
+            "Your services don’t seem to have pages of their own, which makes it hard to rank for each one."], seed),
+            struct["how"]))
+
     if not h1s:
-        return ("Your homepage has no main heading (H1), so it’s less clear to Google what the page is about.",
-                "Homepage headings (no H1 found)")
+        cands.append((78, "No H1", _pick([
+            "Your homepage has no main heading (H1), which is the first thing Google reads to work out what the page is about.",
+            "I couldn’t find a main heading (H1) on your homepage, so Google has less to go on about the page."], seed),
+            "homepage headings (no H1 found)"))
+    elif h1.lower().startswith(GENERIC_H1) and len(h1) < 40:
+        cands.append((78, "Generic H1", (
+            f"Your main heading is just “{h1}”, which tells Google nothing about {trade}"
+            + (f" or {city}." if city else ".")), "homepage main heading (H1)"))
+    elif len(h1s) > 1:
+        cands.append((60, "Multiple H1s", _pick([
+            f"Your homepage has {len(h1s)} H1 headings, so Google gets mixed signals about the main topic.",
+            f"There are {len(h1s)} H1 headings on your homepage, and Google expects one."], seed),
+            "homepage headings"))
+
+    if not title:
+        cands.append((76, "Missing page title", _pick([
+            "Your homepage has no title tag, so Google has to guess what to show in search results.",
+            "There’s no title tag on your homepage, which is the headline people see in Google."], seed),
+            "homepage <title> tag (none found)"))
+    elif title.lower().strip() in GENERIC_TITLES or len(title) < 12:
+        cands.append((76, "Generic page title", (
+            f"Your homepage title is just “{_short(title)}”, so in Google it says nothing about {trade}"
+            + (f" or {city}." if city else ".")), "homepage <title> tag"))
+
+    if city:
+        h1_has = bool(h1) and mentions_region(h1, region)
+        title_has = bool(title) and mentions_region(title, region)
+        if h1 and not h1_has and not h1.lower().startswith(GENERIC_H1):
+            cands.append((72 if not title_has else 52, "H1 missing location", _pick([
+                f"Your main heading says “{h1}” but doesn’t mention {city}, so it gives Google no local signal.",
+                f"Your main heading, “{h1}”, leaves out {city}, which is what local searches are built on."],
+                seed), "homepage main heading (H1)"))
+        if title and title.lower().strip() not in GENERIC_TITLES and len(title) >= 12 and not title_has:
+            cands.append((70 if not h1_has else 50, "Title missing location", _pick([
+                f"Your homepage title (“{_short(title)}”) leaves out {city}, which is the first thing people add to a search.",
+                f"Your homepage title, “{_short(title)}”, doesn’t say where you work."], seed),
+                "homepage <title> tag"))
+
+    if not desc:
+        cands.append((58, "No meta description", _pick([
+            "Your homepage has no meta description, so Google writes the text under your listing for you.",
+            "There’s no meta description on your homepage, so Google picks the snippet people see."], seed),
+            "homepage <head> (meta description not found)"))
+
+    if not soup.find("script", type="application/ld+json"):
+        cands.append((55, "No local business markup", _pick([
+            "Your site has no local business markup, so Google has to guess your address and service area.",
+            "There’s no local business markup on your site, so Google can’t read your address and services directly."],
+            seed), "homepage structured data (none found)"))
+
+    if words < 150:
+        cands.append((50, "Thin homepage text", (
+            f"Your homepage has only about {words} words, which gives Google little to rank you on."),
+            "homepage text"))
+
     if len(imgs) >= 3:
         missing = sum(1 for i in imgs if not (i.get("alt") or "").strip())
         if missing / len(imgs) >= 0.5:
-            return (f"{missing} of the {len(imgs)} images on your homepage have no alt text.",
-                    "Homepage images")
-    if not soup.find("meta", attrs={"name": re.compile(r"^viewport$", re.I)}):
-        return ("Your homepage isn’t set up for mobile screens (no viewport tag).",
-                "Homepage <head> (viewport tag not found)")
-    if not soup.find("script", type="application/ld+json"):
-        return ("Your website has no local business markup, so Google can’t read your address and "
-                "services directly.", "Homepage structured data (none found)")
-    if words < 150:
-        return (f"Your homepage has only about {words} words of text, which is thin for Google.",
-                "Homepage text")
+            cands.append((40, "Images without alt text", (
+                f"{missing} of the {len(imgs)} images on your homepage have no alt text, so Google can’t tell what they show."),
+                "homepage images"))
+
     if elapsed and elapsed > 4:
-        return (f"Your homepage took about {elapsed:.0f} seconds to respond when I checked.",
-                "Homepage load check")
-    if h1s:
-        h1 = _short(h1s[0].get_text(" ", strip=True), 80)
-        if h1:
-            return (f"Your homepage opens with “{h1}”.", "Homepage main heading (H1)")
-    return "", ""
+        cands.append((35, "Slow response", (
+            f"Your homepage took about {elapsed:.0f} seconds to respond when I checked."), "homepage load check"))
+
+    if not cands:
+        return "", "", ""
+    cands.sort(key=lambda c: -c[0])
+    sev, kind, sentence, section = cands[0]
+    return sentence, section, kind
 
 
 def site_snippet(soup):
@@ -733,7 +962,7 @@ LEAD_COLS = [
     "Owner Full Name", "Owner First Name", "Owner Last Name", "Email", "Email Check",
     "Business Type", "Working Region", "Other Regions", "SEO Score", "SEO Rating", "SEO Issues",
     "PageSpeed Performance", "PageSpeed SEO", "Observation", "Site Content", "Site Title",
-    "Meta Description", "H1", "Name Source", "Email Source", "Business Type Source",
+    "Meta Description", "H1", "Observation Type", "Site Structure", "Name Source", "Email Source", "Business Type Source",
     "Region Source", "SEO Source", "Observation Source", "Site Content Source",
     "Skipped Emails", "Status",
 ]
@@ -836,8 +1065,16 @@ def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_p
         out["SEO Rating"] = seo_rating(score)
         out["SEO Issues"] = "; ".join(issues[:4])
         out["SEO Source"] = f"Homepage review of {final_url}"
-        obs, section = build_observation(soup, final_url, took, region)
+        link_paths = internal_paths(pages)
+        sm_urls, sm_src = get_sitemap(final_url, timeout)
+        struct = analyze_structure(link_paths, sm_urls, sm_src, region, out["Business Type"],
+                                   meta_text + " " + body_text)
+        out["Site Structure"] = struct["summary"]
+        seed = zlib.crc32(host_of(final_url).encode())
+        obs, section, kind = build_observation(soup, final_url, took, region, out["Business Type"],
+                                               struct, seed)
         out["Observation"] = obs
+        out["Observation Type"] = kind
         out["Observation Source"] = f"{final_url} — {section}" if obs else ""
         snippet, sec = site_snippet(soup)
         out["Site Content"] = snippet
@@ -856,7 +1093,15 @@ def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_p
 # EMAIL TEMPLATES ({placeholders})
 # =====================================================================
 TEMPLATE_LABELS = ["Initial Email", "Follow-up 1", "Follow-up 2", "Follow-up 3"]
-PH_RE = re.compile(r"\{([^{}]+)\}")
+PH_RE = re.compile(r"\{\{([^{}]+)\}\}|\{([^{}]+)\}")
+
+
+def ph_inner(m):
+    return (m.group(1) or m.group(2) or "").strip()
+
+
+def ph_label(m):
+    return "{" + ph_inner(m) + "}"
 
 
 def norm_key(s):
@@ -965,20 +1210,22 @@ def render_template(tpl, r, extras, sender):
     used, missing, unknown = {}, [], []
 
     def sub(m):
-        ph = m.group(0)
-        v, src, known = lookup(m.group(1), r, extras, sender)
+        ph, label = m.group(0), ph_label(m)
+        inner = ph_inner(m)
+        v, src, known = lookup(inner, r, extras, sender)
         if not known:
             unknown.append(ph)
             return ph
         if v == "":
-            missing.append(ph)
+            missing.append(label)
             return ph
-        used[ph] = (v, src)
-        if ALIAS.get(norm_key(m.group(1))) == "observation":
+        used[label] = (v, src)
+        if ALIAS.get(norm_key(inner)) == "observation":
             before = m.string[:m.start()].rstrip()
             after = m.string[m.end():m.end() + 1]
-            if before and before[-1] not in ".!?:\n" and v.startswith("Your "):
-                v = "your " + v[5:]          # mid-sentence: “still your homepage…”
+            first = v.split(" ", 1)[0]
+            if before and before[-1] not in ".!?:\n" and first in ("Your", "You", "There", "There’s", "The", "Only"):
+                v = v[0].lower() + v[1:]     # mid-sentence: “still your homepage…”
             if v.endswith(".") and after == ".":
                 v = v[:-1]                   # template already adds the full stop
         return v
@@ -1025,11 +1272,11 @@ def fill_table(r, extras, templates, sender):
         if not (t or "").strip():
             continue
         for m in PH_RE.finditer(t):
-            ph = m.group(0)
+            ph = ph_label(m)
             if ph.lower() in seen:
                 continue
             seen.add(ph.lower())
-            v, src, known = lookup(m.group(1), r, extras, sender)
+            v, src, known = lookup(ph_inner(m), r, extras, sender)
             if not known:
                 rows.append({"Placeholder": ph, "Filled with": "(not recognised, left as is)", "Source": ""})
             elif v == "":
@@ -1380,27 +1627,50 @@ def _templates():
     return st.session_state["templates"]
 
 
+def _step_key():
+    # A fresh widget key for every screen of the pop-up, so no old widget state can leak in.
+    return f"tpl_in_{st.session_state.get('tpl_nav', 0)}"
+
+
 def _save_current(step):
-    st.session_state["templates"][step] = st.session_state.get(f"tpl_input_{step}", "")
+    k = _step_key()
+    if k in st.session_state:
+        st.session_state["templates"][step] = st.session_state[k]
+
+
+def _on_tpl_change(step):
+    _save_current(step)
+
+
+def _go(step_to):
+    st.session_state["tpl_step"] = step_to
+    st.session_state["tpl_nav"] = st.session_state.get("tpl_nav", 0) + 1
+    st.rerun(scope="fragment")
+
+
+def _finish():
+    st.session_state["tpl_decided"] = True
+    if st.session_state.pop("tpl_start_after", False):
+        st.session_state["start_requested"] = True
+    st.rerun()
 
 
 @st.dialog("Your email templates", width="large")
 def template_dialog():
     templates = _templates()
     step = st.session_state.get("tpl_step", 0)
-    key = f"tpl_input_{step}"
-    if key not in st.session_state:
-        st.session_state[key] = templates[step]
 
     st.progress((step + 1) / 4, text=f"Step {step + 1} of 4")
     st.markdown(f"### Enter your {TEMPLATE_LABELS[step].lower()}")
-    st.caption("Paste your email here, with the subject line if you like. Anything inside { } is filled in "
-               "for each business. Text without curly brackets is never changed. "
+    st.caption("Paste your email here, with the subject line if you like. Anything inside { } or {{ }} is "
+               "filled in for each business. Text without curly brackets is never changed. "
                "Leave a step empty if you don’t need it.")
-    st.text_area("Template", key=key, height=280, label_visibility="collapsed",
-                 placeholder="Hi {name},\n\n{observation}\n\n...")
+    st.text_area("Template", value=templates[step], key=_step_key(), height=280,
+                 label_visibility="collapsed", placeholder="Hi {name},\n\n{observation}\n\n...",
+                 on_change=_on_tpl_change, args=(step,))
     with st.expander("Placeholders you can use"):
         st.markdown(
+            "Single `{name}` or double `{{name}}` curly brackets both work.  \n"
             "`{name}` `{first name}` `{full name}` `{last name}` (becomes “there” if no owner name is found)  \n"
             "`{business name}` `{business type}` `{region}` `{website}` `{email}`  \n"
             "`{seo score}` `{seo rating}` `{seo issues}` `{observation}` `{site content}` "
@@ -1411,31 +1681,22 @@ def template_dialog():
     c1, c2, c3 = st.columns([1, 1.4, 1])
     if c1.button("Back", disabled=step == 0, key=f"tpl_back_{step}"):
         _save_current(step)
-        st.session_state["tpl_step"] = step - 1
-        st.rerun(scope="fragment")
+        _go(step - 1)
     if c2.button("Skip (leads only)", key=f"tpl_skip_{step}"):
         st.session_state["templates"] = ["", "", "", ""]
-        st.session_state["tpl_decided"] = True
-        if st.session_state.pop("tpl_start_after", False):
-            st.session_state["start_requested"] = True
-        st.rerun()
+        _finish()
     if c3.button("Next" if step < 3 else "Finish", key=f"tpl_next_{step}"):
         _save_current(step)
         if step < 3:
-            st.session_state["tpl_step"] = step + 1
-            st.rerun(scope="fragment")
+            _go(step + 1)
         else:
-            st.session_state["tpl_decided"] = True
-            if st.session_state.pop("tpl_start_after", False):
-                st.session_state["start_requested"] = True
-            st.rerun()
+            _finish()
 
 
 def open_template_dialog(start_after):
     st.session_state["tpl_step"] = 0
+    st.session_state["tpl_nav"] = st.session_state.get("tpl_nav", 0) + 1
     st.session_state["tpl_start_after"] = start_after
-    for i, t in enumerate(_templates()):
-        st.session_state[f"tpl_input_{i}"] = t
     template_dialog()
 
 
@@ -1641,7 +1902,8 @@ if "results" in st.session_state:
     main_cols = ["Business Name", "Business Type", "Working Region", "Owner Full Name",
                  "Owner First Name", "Owner Last Name", "Email", "Website URL",
                  "SEO Score", "SEO Rating", "SEO Issues", "Observation"]
-    source_cols = ["Name Source", "Email Source", "Email Check", "Business Type Source",
+    source_cols = ["Observation Type", "Site Structure", "Name Source", "Email Source", "Email Check",
+                   "Business Type Source",
                    "Region Source", "SEO Source", "Observation Source", "Site Content",
                    "Site Content Source", "Other Regions", "Skipped Emails", "Status"]
     if df["PageSpeed Performance"].notna().any():
