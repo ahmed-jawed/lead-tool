@@ -8,6 +8,7 @@ or copy-paste.
 """
 
 import base64
+import functools
 import io
 import json
 import re
@@ -43,6 +44,10 @@ HEADERS = {
     "Accept-Language": "en",
 }
 
+HEADERS_ALT = dict(HEADERS, **{
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Referer": "https://www.google.com/", "Upgrade-Insecure-Requests": "1"})
+
 LINK_KEYWORDS = ("contact", "about", "team", "our-story", "who-we-are", "meet", "owner")
 FALLBACK_PATHS = ("/contact", "/contact-us", "/about", "/about-us", "/our-team", "/team")
 
@@ -76,7 +81,8 @@ JUNK_EMAIL_PARTS = (
 )
 
 ROLE = (r"(?i:owner(?:\s*(?:/|&|and)\s*operator)?|co-?founder|founder|"
-        r"managing\s+director|director|proprietor|president|ceo)")
+        r"founding\s+(?:attorney|partner|lawyer|member)|managing\s+(?:director|attorney|partner|principal)|"
+        r"principal(?:\s+(?:attorney|lawyer|partner))?|director|proprietor|president|ceo)")
 TOKEN = r"(?:O['’][A-Z][a-z]+|[A-Z][a-z]+(?:[A-Z][a-z]+)?(?:[\-][A-Z][a-z]+)?)"
 NAME = r"(" + TOKEN + r"(?:\s" + TOKEN + r"){1,3})"
 NAME_PATTERNS = [
@@ -84,12 +90,17 @@ NAME_PATTERNS = [
     re.compile(NAME + r"\s*[,\-–—|(]\s*" + ROLE),
     re.compile(r"(?i:founded|owned|started|established|run|operated|led)\s+(?i:and\s+operated\s+)?(?i:by)\s+" + NAME),
     re.compile(r"(?i:owner\s+is|founder\s+is)\s+" + NAME),
+    re.compile(r"(?i:\bowner|co-?founder|\bfounder|managing\s+(?:partner|attorney)|principal\s+attorney|"
+               r"founding\s+(?:attorney|partner))\s+" + NAME),
 ]
 NAME_STOPWORDS = {
     "meet", "hi", "hello", "about", "contact", "our", "the", "team", "by", "from",
     "your", "we", "us", "call", "email", "mr", "mrs", "ms", "dr", "licensed",
     "family", "owned", "operated", "local", "founded", "managing", "director",
     "owner", "founder", "ceo", "president", "and", "of", "at", "with", "led",
+    "co", "pc", "pllc", "llp", "esq", "jr", "sr", "ii", "iii", "dds", "dmd", "md", "phd", "cpa",
+    "attorney", "lawyer", "principal", "partner", "founding",
+    "consultation", "consultations", "today", "now", "schedule", "book", "practice", "areas", "our",
 }
 NAME_BLACKLIST = {
     "roofing", "roof", "roofs", "services", "service", "company", "contractors",
@@ -107,12 +118,19 @@ NAME_BLACKLIST = {
     "gutter", "guard", "clean", "coat", "painting", "electrical", "air",
     "conditioning", "australian", "sydney", "melbourne", "brisbane", "perth",
     "pro", "central", "wide", "skyline",
+    "law", "legal", "firm", "office", "offices", "attorneys", "lawyers", "associates", "partners",
+    "immigration", "injury", "clinic", "dental", "dentistry", "medical", "health", "center", "centre",
+    "institute", "academy", "studio", "salon", "spa", "restaurant", "cafe", "bank", "insurance",
+    "realty", "properties", "consulting", "consultants", "agency", "marketing", "design", "digital",
+    "tech", "technologies", "systems", "international", "global", "national", "american", "america",
+    "college", "school", "hospital", "city", "county", "state", "angeles",
 }
 
 # =====================================================================
 # BUSINESS TYPE
 # =====================================================================
 TYPE_KEYWORDS = {
+    # ---- home & trade services
     "Roofing": ["roof", "roofing", "roofer", "roofers", "re-roof", "reroof", "colorbond",
                 "roof tile", "roof restoration", "roof repair", "metal roof", "slate roof"],
     "Plumbing": ["plumb", "plumber", "plumbers", "plumbing", "hot water", "blocked drain",
@@ -123,39 +141,271 @@ TYPE_KEYWORDS = {
                                 "refrigeration", "ducted"],
     "Solar": ["solar", "photovoltaic", "battery storage"],
     "Building & Construction": ["builder", "builders", "building", "construction", "renovation",
-                                "renovations", "carpentry", "carpenter", "extension", "remodel"],
+                                "renovations", "carpentry", "carpenter", "extension", "remodel",
+                                "general contractor"],
     "Painting": ["painter", "painters", "painting"],
-    "Cleaning": ["cleaning", "cleaner", "cleaners", "pressure wash", "pressure cleaning"],
+    "Cleaning": ["cleaning", "cleaner", "cleaners", "pressure wash", "pressure cleaning", "janitorial"],
     "Landscaping & Fencing": ["landscap", "garden", "fencing", "fence", "paving", "concreting", "turf"],
-    "Pest Control": ["pest", "termite"],
-    "Flooring & Tiling": ["tiler", "tilers", "tiling", "flooring"],
+    "Tree Services": ["tree removal", "tree service", "arborist", "tree lopping", "stump"],
+    "Pest Control": ["pest", "termite", "exterminat"],
+    "Flooring & Tiling": ["tiler", "tilers", "tiling", "flooring", "carpet"],
     "Waterproofing": ["waterproof"],
     "Insulation": ["insulation"],
+    "Locksmith": ["locksmith"],
+    "Moving & Storage": ["removalist", "moving company", "movers", "self storage", "storage unit"],
+    "Pool Services": ["swimming pool", "pool builder", "pool cleaning", "pool service"],
+    "Windows, Doors & Blinds": ["window", "glazing", "shutters", "blinds", "curtain", "garage door"],
+    "Kitchens & Bathrooms": ["kitchen", "bathroom", "cabinet", "joinery", "vanity"],
+    "Security Systems": ["security system", "alarm", "cctv", "surveillance"],
+    "Appliance Repair": ["appliance repair", "washing machine repair", "fridge repair"],
+    "Handyman": ["handyman", "odd jobs"],
+    # ---- legal
+    "Immigration Law": ["immigration", "visa", "green card", "asylum", "naturalization",
+                        "naturalisation", "deportation", "citizenship", "uscis"],
+    "Family Law": ["family law", "divorce", "child custody", "custody", "child support"],
+    "Criminal Defense Law": ["criminal defense", "criminal defence", "dui", "dwi", "defense attorney",
+                             "criminal lawyer"],
+    "Personal Injury Law": ["personal injury", "car accident", "truck accident", "slip and fall",
+                            "wrongful death", "injury lawyer"],
+    "Estate Planning & Probate Law": ["estate planning", "probate", "living trust", "wills and trusts",
+                                      "trust attorney", "estate lawyer"],
+    "Bankruptcy Law": ["bankruptcy", "debt relief"],
+    "Employment Law": ["employment law", "wrongful termination", "workers compensation",
+                       "workers' compensation", "employment lawyer"],
+    "Real Estate Law": ["real estate attorney", "real estate law", "landlord tenant", "conveyanc"],
+    "Business & Corporate Law": ["business law", "corporate law", "business attorney", "contract law",
+                                 "commercial law"],
+    "Intellectual Property Law": ["trademark", "patent", "copyright attorney", "intellectual property"],
+    "Tax Law": ["tax attorney", "tax law", "tax lawyer"],
+    "General Law Firm": ["law firm", "law office", "law offices", "attorney", "attorneys", "lawyer",
+                         "lawyers", "solicitor", "solicitors", "barrister", "legal services", "advocate"],
+    "Migration Agent / Consultant": ["migration agent", "immigration consultant", "visa consultant",
+                                     "migration consultant", "migration services"],
+    # ---- health & wellbeing
+    "Dental": ["dentist", "dentistry", "dental", "orthodont", "implant dentist"],
+    "Medical Clinic": ["medical clinic", "physician", "doctor", "primary care", "urgent care",
+                       "family medicine", "gp clinic", "medical centre", "medical center"],
+    "Chiropractic": ["chiropract"],
+    "Physiotherapy": ["physiotherap", "physical therapy", "sports injury clinic"],
+    "Mental Health": ["therapist", "counselling", "counseling", "psycholog", "psychiatr", "mental health"],
+    "Cosmetic & Med Spa": ["dermatolog", "botox", "cosmetic surgery", "medspa", "med spa", "aesthetic clinic"],
+    "Optometry": ["optometr", "eye care", "optician", "eye clinic"],
+    "Veterinary": ["veterinar", "vet clinic", "animal hospital", "pet clinic"],
+    "Pharmacy": ["pharmacy", "chemist"],
+    "Home & Aged Care": ["home care", "caregiver", "aged care", "senior care", "disability support"],
+    "Hair Salon & Barber": ["hair salon", "hairdresser", "barber", "hair studio"],
+    "Beauty Salon & Spa": ["beauty salon", "nail salon", "day spa", "massage", "waxing", "lash",
+                           "skincare clinic", "facial"],
+    "Fitness & Gym": ["gym", "fitness", "personal trainer", "crossfit", "yoga", "pilates", "martial arts"],
+    # ---- food, hospitality, travel, events
+    "Restaurant & Cafe": ["restaurant", "cafe", "café", "bistro", "pizzeria", "grill", "diner",
+                          "eatery", "coffee shop"],
+    "Catering": ["catering", "caterer"],
+    "Bakery": ["bakery", "patisserie"],
+    "Hotel & Accommodation": ["hotel", "motel", "resort", "bed and breakfast", "guest house", "hostel"],
+    "Bar, Brewery & Winery": ["brewery", "winery", "distillery", "taproom", "cellar door"],
+    "Travel & Tours": ["travel agency", "travel agent", "tour operator", "tours", "holiday packages"],
+    "Weddings & Events": ["wedding planner", "event planning", "event hire", "party hire", "wedding venue",
+                          "event venue"],
+    "Photography & Video": ["photograph", "videograph", "wedding photo"],
+    # ---- automotive & transport
+    "Auto Repair": ["auto repair", "mechanic", "car repair", "automotive", "tyre", "brake service",
+                    "auto body", "collision repair"],
+    "Car Dealership": ["car dealer", "dealership", "used cars", "pre-owned"],
+    "Car Detailing & Wash": ["detailing", "car wash", "window tint"],
+    "Towing": ["towing", "tow truck"],
+    "Transport & Logistics": ["freight", "logistics", "courier", "trucking", "haulage", "shipping company"],
+    # ---- money & property
+    "Real Estate": ["real estate", "realtor", "property management", "estate agent", "realty"],
+    "Mortgage & Lending": ["mortgage", "loan", "lending", "credit union"],
+    "Accounting & Tax": ["accountant", "accounting", "bookkeep", "cpa", "tax return", "tax preparation"],
+    "Financial Planning": ["financial adviser", "financial advisor", "financial planning",
+                           "wealth management", "investment"],
+    "Insurance": ["insurance", "insurer"],
+    # ---- professional & digital
+    "Marketing & Advertising": ["marketing agency", "digital marketing", "advertising", "seo agency",
+                                "branding agency"],
+    "Web Design & IT": ["web design", "web development", "it support", "managed it", "software development",
+                        "app development", "cyber security"],
+    "Architecture & Design": ["architect", "interior design", "interior designer", "landscape architect"],
+    "Engineering & Surveying": ["engineering", "surveyor", "surveying"],
+    "Recruitment & Staffing": ["recruitment", "staffing", "recruiter", "employment agency"],
+    "Consulting": ["consulting", "consultancy", "consultant"],
+    "Printing & Signage": ["printing", "signage", "print shop", "screen print"],
+    "Translation": ["translation", "translator", "interpreting"],
+    "Education & Tutoring": ["tutor", "tutoring", "academy", "college", "coaching", "learning centre",
+                             "learning center", "training course"],
+    "Childcare": ["childcare", "child care", "daycare", "preschool", "nursery school", "kindergarten"],
+    # ---- retail, community, industry
+    "Pet Services": ["pet grooming", "dog training", "kennel", "pet boarding", "dog groom"],
+    "Funeral Services": ["funeral", "cremation", "memorial"],
+    "Retail Store": ["boutique", "retail store", "shop online", "furniture", "jewel", "florist", "flowers"],
+    "Manufacturing & Industrial": ["manufactur", "fabrication", "industrial supplies", "machining"],
+    "Agriculture": ["farm", "agricultur", "grower", "livestock"],
+    "Non-profit & Community": ["charity", "non-profit", "nonprofit", "foundation", "church", "ministry"],
 }
+TYPE_WEIGHT = {"General Law Firm": 0.6, "Consulting": 0.6, "Retail Store": 0.6}
 TYPE_PATTERNS = {
     t: [re.compile(r"\b" + re.escape(k)) for k in kws] for t, kws in TYPE_KEYWORDS.items()
 }
 
+SCHEMA_LABELS = {
+    "attorney": "General Law Firm", "legalservice": "General Law Firm", "notary": "General Law Firm",
+    "dentist": "Dental", "physician": "Medical Clinic", "medicalclinic": "Medical Clinic",
+    "plumber": "Plumbing", "electrician": "Electrical", "roofingcontractor": "Roofing",
+    "hvacbusiness": "Air Conditioning & HVAC", "autorepair": "Auto Repair",
+    "beautysalon": "Beauty Salon & Spa", "hairsalon": "Hair Salon & Barber",
+    "restaurant": "Restaurant & Cafe", "cafeorcoffeeshop": "Restaurant & Cafe",
+    "realestateagent": "Real Estate", "accountingservice": "Accounting & Tax",
+    "financialservice": "Financial Planning", "insuranceagency": "Insurance",
+    "travelagency": "Travel & Tours", "veterinarycare": "Veterinary", "childcare": "Childcare",
+    "school": "Education & Tutoring", "healthclub": "Fitness & Gym",
+    "sportsactivitylocation": "Fitness & Gym", "locksmith": "Locksmith",
+    "movingcompany": "Moving & Storage", "generalcontractor": "Building & Construction",
+    "homeandconstructionbusiness": "Building & Construction", "housepainter": "Painting",
+    "autodealer": "Car Dealership", "hotel": "Hotel & Accommodation",
+}
+GENERIC_SCHEMA = {
+    "localbusiness", "organization", "website", "webpage", "webpageelement", "breadcrumblist", "person",
+    "place", "thing", "professionalservice", "store", "corporation", "imageobject", "searchaction",
+    "sitenavigationelement", "wpheader", "wpfooter", "offer", "product", "service", "contactpoint",
+    "postaladdress", "geocoordinates", "openinghoursspecification", "aggregaterating", "review",
+    "blogposting", "article", "faqpage", "question", "answer", "listitem", "itemlist", "readaction",
+    "entrypoint", "collectionpage", "aboutpage", "contactpage", "videoobject", "brand", "city", "state",
+    "country", "administrativearea", "monetaryamount", "rating", "language", "audience", "linkaction",
+    "potentialaction", "mapaction", "imagegallery", "blog", "newsarticle", "sitenavigationelement",
+}
 
-def classify_type(name_text, meta_text, body_text):
-    """Returns (type, where_the_evidence_came_from)."""
-    name_text, meta_text, body_text = name_text.lower(), meta_text.lower(), body_text.lower()
-    best, best_total, best_parts = "Unknown", 0, (0, 0, 0)
-    for t, pats in TYPE_PATTERNS.items():
-        n = m = b = 0
-        for p in pats:
-            if p.search(name_text):
-                n += 6
-            if p.search(meta_text):
-                m += 3
-            b += min(len(p.findall(body_text)), 6) * 0.5
-        total = n + m + b
-        if total > best_total:
-            best, best_total, best_parts = t, total, (n, m, b)
-    if best_total < 3:
-        return "Unknown", ""
+STOP = set("""
+a an and are as at be been by for from has have home i if in into is it its of on or our out so than that
+the their them then there these they this those to up us was we were what when where which who will with
+you your yours welcome about contact services service company best top quality free quote quotes call near
+official website site page click here learn more read get started today new all any most one two three four
+five first second professional professionals experienced expert experts trusted local family owned operated
+licensed insured since years year serving provide provides providing offer offers offering help helps helping
+team staff work works working customer customers client clients support solutions solution group llc inc ltd
+pty corp limited privacy policy terms conditions rights reserved copyright menu navigation skip content
+blog news gallery faq reviews testimonials request book online appointment schedule consultation consultations
+affordable reliable friendly dedicated leading premier award winning why choose make sure need needs want
+every just also can how very much many well like using use used over both each other such only while after
+before during without within across around through between under again further once here
+""".split())
+
+
+def camel_split(s):
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s).strip()
+
+
+def infer_niche(name_text, meta_text, body_text, region):
+    """Best guess for niches that are not in the list: the words the site itself uses most."""
+    region_words = set(re.findall(r"[a-z]+", (region or "").lower()))
+    name_words = set(re.findall(r"[a-z]{4,}", (name_text or "").lower()))
+    scores = Counter()
+    # (text, points per mention, most mentions counted): stops one repeated word from swamping the rest
+    for text, weight, cap in ((name_text, 0.5, 2), (meta_text, 3.0, 4), (body_text[:6000], 0.5, 6)):
+        seen = Counter()
+        for w in re.findall(r"[a-z][a-z'\-]{3,}", (text or "").lower()):
+            w = w.strip("'-")
+            if len(w) < 4 or w in STOP or w in region_words:
+                continue
+            seen[w] += 1
+        for w, n in seen.items():
+            scores[w] += weight * min(n, cap) * (0.5 if w in name_words and weight > 0.5 else 1.0)
+    if not scores:
+        return ""
+    ranked = [w for w, sc in scores.most_common(4) if sc >= 5]
+    if not ranked:
+        return ""
+    first = ranked[0]
+    phrase = first
+    meta_l = (meta_text or "").lower()
+    for other in ranked[1:]:
+        if re.search(rf"\b{re.escape(first)}\s+{re.escape(other)}\b", meta_l):
+            phrase = f"{first} {other}"
+            break
+        if re.search(rf"\b{re.escape(other)}\s+{re.escape(first)}\b", meta_l):
+            phrase = f"{other} {first}"
+            break
+    return phrase.title()
+
+
+def classify_type(name_text, meta_text, body_text, schema_types=(), region=""):
+    """Returns (type, where_the_evidence_came_from). Works for any niche."""
+    schema_label, schema_raw = "", ""
+    for t in schema_types:
+        low = t.lower()
+        if low in GENERIC_SCHEMA:
+            continue
+        schema_raw = t
+        schema_label = SCHEMA_LABELS.get(low) or camel_split(t)
+        break
+    extra = f" . {schema_label}" if schema_label else ""
+    name_l, meta_l, body_l = name_text.lower(), (meta_text + extra).lower(), body_text.lower()
     labels = ["Business name or category in your sheet", "Website title and headings", "Website text"]
-    return best, labels[best_parts.index(max(best_parts))]
+    for general_pass in (False, True):
+        best, best_total, best_parts = "", 0, (0, 0, 0)
+        for t, pats in TYPE_PATTERNS.items():
+            if (t in TYPE_WEIGHT) != general_pass:
+                continue
+            n = m = b = 0
+            for p in pats:
+                if p.search(name_l):
+                    n += 6
+                if p.search(meta_l):
+                    m += 3
+                b += min(len(p.findall(body_l)), 6) * 0.5
+            total = n + m + b
+            if total > best_total:
+                best, best_total, best_parts = t, total, (n, m, b)
+        if best and best_total >= 3:
+            return best, labels[best_parts.index(max(best_parts))]
+    if schema_label:
+        return schema_label, f"Website structured data (type: {schema_raw})"
+    phrase = infer_niche(name_text, meta_text, body_text, region)
+    if phrase:
+        return f"Other: {phrase}", "Website title, headings and description (best guess, please check)"
+    return "Unknown", ""
+
+
+def schema_types(blocks):
+    out = []
+
+    def walk(node):
+        if isinstance(node, list):
+            for n in node:
+                walk(n)
+        elif isinstance(node, dict):
+            t = node.get("@type")
+            for x in (t if isinstance(t, list) else [t]):
+                if isinstance(x, str) and x not in out:
+                    out.append(x)
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+
+    for b in blocks:
+        walk(b)
+    return out
+
+
+def search_phrase(btype):
+    """How a customer would search for this kind of business (used inside observations)."""
+    if btype in TRADE:
+        return TRADE[btype][1]
+    if btype.startswith("Other:"):
+        return btype[6:].strip().lower()
+    if btype and btype != "Unknown":
+        return btype.lower()
+    return ""
+
+
+def svc_keywords(btype):
+    if btype in TRADE:
+        return TRADE[btype][0]
+    kws = TYPE_KEYWORDS.get(btype)
+    if kws:
+        return [re.sub(r"[^a-z ]", "", k.lower()) for k in kws if len(k) >= 5][:12]
+    return []
 
 
 # =====================================================================
@@ -213,19 +463,6 @@ REGION_PATTERNS = [
 ]
 
 
-def country_from_host(host):
-    host = host.lower()
-    if host.endswith(".com.au") or host.endswith(".au") or host.endswith(".net.au"):
-        return "AU"
-    if host.endswith(".co.uk") or host.endswith(".uk"):
-        return "UK"
-    if host.endswith(".ca"):
-        return "CA"
-    if host.endswith(".qa"):
-        return "QA"
-    return None
-
-
 def detect_region(weighted_texts, country):
     """weighted_texts: list of (text, weight, label). Returns (main, others, source_label)."""
     counts = Counter()
@@ -251,6 +488,277 @@ def detect_region(weighted_texts, country):
     return main, ", ".join(ranked[1:4]), source
 
 
+GENERIC_TLDS = {"io", "me", "tv", "ai", "co", "ly", "cc", "fm", "gg", "vc", "sh", "gl", "ws", "nu", "to",
+                "la", "so", "ms", "app", "dev"}
+
+US_STATES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
+    "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "DC": "District of Columbia",
+    "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois", "IN": "Indiana",
+    "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana", "ME": "Maine", "MD": "Maryland",
+    "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri",
+    "MT": "Montana", "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey",
+    "NM": "New Mexico", "NY": "New York", "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio",
+    "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island",
+    "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas", "UT": "Utah",
+    "VT": "Vermont", "VA": "Virginia", "WA": "Washington", "WV": "West Virginia", "WI": "Wisconsin",
+    "WY": "Wyoming",
+}
+STATE_BY_NAME = {v.lower(): k for k, v in US_STATES.items()}
+CA_PROV = {"01": "AB", "02": "BC", "03": "MB", "04": "NB", "05": "NL", "07": "NS", "08": "ON",
+           "09": "PE", "10": "QC", "11": "SK", "12": "YT", "13": "NT", "14": "NU"}
+AU_STATE = {"01": "ACT", "02": "NSW", "03": "NT", "04": "QLD", "05": "SA", "06": "TAS", "07": "VIC",
+            "08": "WA"}
+STREET_WORDS = {
+    "street", "st", "avenue", "ave", "road", "rd", "boulevard", "blvd", "drive", "dr", "lane", "ln", "way",
+    "court", "ct", "place", "pl", "suite", "ste", "floor", "fl", "plaza", "parkway", "pkwy", "highway",
+    "hwy", "square", "sq", "building", "bldg", "unit", "level", "north", "south", "east", "west", "n", "s",
+    "e", "w", "ne", "nw", "se", "sw", "po", "box", "center", "centre", "tower", "terrace", "trail",
+    "circle", "cir", "crescent", "cres", "close", "office", "offices", "address", "visit", "located",
+}
+NOT_CITIES = {"reading", "mobile", "normal", "nice", "orange", "surprise", "sandy", "bath", "wells",
+              "derby", "hope", "union", "golden", "florence", "charity", "washington", "jackson",
+              "madison", "lincoln", "jordan", "victoria", "georgia", "phoenix", "austin"}
+
+_CITYPHRASE = r"((?:[A-Z][A-Za-z.'’\-]*\s+){0,3}[A-Z][A-Za-z.'’\-]*)"
+_ST_ALT = "|".join(sorted(list(US_STATES) + [n.title() for n in STATE_BY_NAME], key=len, reverse=True))
+US_ADDR_RE = re.compile(_CITYPHRASE + r",?\s+(" + _ST_ALT + r")\.?,?\s+(\d{5})(?:-\d{4})?\b")
+CA_ADDR_RE = re.compile(_CITYPHRASE + r",?\s+(AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT)\s+"
+                        r"([A-Z]\d[A-Z]\s?\d[A-Z]\d)\b")
+AU_ADDR_RE = re.compile(_CITYPHRASE + r",?\s+(NSW|VIC|QLD|WA|SA|TAS|ACT|NT)\s+(\d{4})\b")
+UK_ADDR_RE = re.compile(_CITYPHRASE + r",?\s+([A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})\b")
+CAP_PHRASE_RE = re.compile(r"\b[A-Z][a-z]+(?:[\-'][A-Z][a-z]+)?(?:\s+[A-Z][a-z]+){0,2}")
+
+
+@functools.lru_cache(maxsize=1)
+def geo():
+    """World city database (offline). Returns None if the library is not installed."""
+    try:
+        import geonamescache
+        gc = geonamescache.GeonamesCache()
+        by_name = defaultdict(list)
+        for c in gc.get_cities().values():
+            by_name[c["name"].lower()].append(c)
+        countries = gc.get_countries()
+        tld = {v["tld"].lower().lstrip("."): k for k, v in countries.items() if v.get("tld")}
+        return {"by_name": by_name, "countries": countries, "tld": tld}
+    except Exception:
+        return None
+
+
+def country_from_host(host):
+    host = host.lower()
+    last = host.rsplit(".", 1)[-1]
+    if last in GENERIC_TLDS:
+        return None
+    g = geo()
+    cc = g["tld"].get(last) if g else None
+    if cc is None:
+        cc = {"au": "AU", "uk": "GB", "ca": "CA", "qa": "QA", "us": "US"}.get(last)
+    return "UK" if cc == "GB" else cc
+
+
+def country_code_from_text(text, host_country=None):
+    t = (text or "").strip().lower()
+    if not t:
+        return host_country
+    if t in ("us", "usa", "united states", "united states of america", "u.s.", "u.s.a."):
+        return "US"
+    if t in ("uk", "gb", "united kingdom", "great britain", "england", "scotland", "wales"):
+        return "UK"
+    g = geo()
+    if g:
+        for cc, v in g["countries"].items():
+            if t == cc.lower() or t == v["name"].lower():
+                return "UK" if cc == "GB" else cc
+    return host_country
+
+
+def _country_name(cc):
+    if cc == "UK":
+        return "UK"
+    g = geo()
+    return g["countries"].get(cc, {}).get("name", cc) if g else cc
+
+
+def format_city(c):
+    cc, adm, name = c["countrycode"], c.get("admin1code", ""), c["name"]
+    if cc == "US" and adm in US_STATES:
+        return f"{name}, {adm}"
+    if cc == "CA" and adm in CA_PROV:
+        return f"{name}, {CA_PROV[adm]}"
+    if cc == "AU" and adm in AU_STATE:
+        return f"{name}, {AU_STATE[adm]}"
+    if cc == "GB":
+        return f"{name}, UK"
+    return f"{name}, {_country_name(cc)}"
+
+
+def best_city(name, cc=None, state=None, min_pop=0):
+    g = geo()
+    if not g:
+        return None
+    cands = g["by_name"].get(name.lower().strip(), [])
+    if cc:
+        cc2 = "GB" if cc == "UK" else cc
+        cands = [c for c in cands if c["countrycode"] == cc2]
+    if state:
+        cands = [c for c in cands if c.get("admin1code") == state]
+    cands = [c for c in cands if c["population"] >= min_pop]
+    return max(cands, key=lambda c: c["population"]) if cands else None
+
+
+def _trim_city(phrase, state=None, cc=None):
+    """Takes the words before 'State ZIP' and keeps just the city (drops street words)."""
+    toks = phrase.replace(",", " ").split()
+    for n in (3, 2, 1):
+        if len(toks) >= n:
+            cand = " ".join(toks[-n:])
+            if best_city(cand, cc, state if cc == "US" else None):
+                return cand
+    out = []
+    for t in reversed(toks):
+        if t.lower().strip(".") in STREET_WORDS or len(out) == 3:
+            break
+        out.insert(0, t)
+    return " ".join(out)
+
+
+def address_matches(text):
+    """Finds postal-style addresses in text. Returns [(region, snippet)]."""
+    found = []
+    if not text:
+        return found
+    for m in US_ADDR_RE.finditer(text):
+        st_ = m.group(2)
+        st_ = st_ if st_ in US_STATES else STATE_BY_NAME.get(st_.lower(), "")
+        city = _trim_city(m.group(1), st_, "US")
+        if st_ and city:
+            found.append((f"{city}, {st_}", m.group(0)))
+    for m in CA_ADDR_RE.finditer(text):
+        city = _trim_city(m.group(1), None, "CA")
+        if city:
+            found.append((f"{city}, {m.group(2)}", m.group(0)))
+    for m in AU_ADDR_RE.finditer(text):
+        city = _trim_city(m.group(1), None, "AU")
+        if city:
+            found.append((f"{city}, {m.group(2)}", m.group(0)))
+    for m in UK_ADDR_RE.finditer(text):
+        city = _trim_city(m.group(1), None, "GB")
+        if city and city.lower() not in STREET_WORDS:
+            found.append((f"{city}, UK", m.group(0)))
+    return [(r, s[:90]) for r, s in found]
+
+
+def addresses_from_jsonld(blocks):
+    """(locality, region, country) triples from structured data."""
+    out = []
+
+    def walk(node):
+        if isinstance(node, list):
+            for n in node:
+                walk(n)
+        elif isinstance(node, dict):
+            loc = node.get("addressLocality")
+            if isinstance(loc, str) and loc.strip():
+                ctry = node.get("addressCountry")
+                if isinstance(ctry, dict):
+                    ctry = ctry.get("name")
+                out.append((loc.strip(), str(node.get("addressRegion") or "").strip(),
+                            str(ctry or "").strip()))
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+
+    for b in blocks:
+        walk(b)
+    return out
+
+
+def format_ld_address(loc, region, ctry, host_country):
+    cc = country_code_from_text(ctry, host_country)
+    reg = region.strip()
+    if reg:
+        up = reg.upper().rstrip(".")
+        if up in US_STATES:
+            return f"{loc}, {up}"
+        if reg.lower() in STATE_BY_NAME:
+            return f"{loc}, {STATE_BY_NAME[reg.lower()]}"
+        if cc in ("AU", "CA") and len(reg) <= 3:
+            return f"{loc}, {up}"
+    if cc == "US" and not reg:
+        c = best_city(loc, "US")
+        return format_city(c) if c else f"{loc}, US"
+    if cc:
+        return f"{loc}, {_country_name(cc)}"
+    c = best_city(loc)
+    return format_city(c) if c else loc
+
+
+def gazetteer_counts(text, cc_hint):
+    """City names found in free text (world database). Used only when no address is found."""
+    counts = Counter()
+    g = geo()
+    if not g or not text:
+        return counts
+    for m in CAP_PHRASE_RE.finditer(text):
+        words = m.group(0).split()
+        for n in range(len(words), 0, -1):
+            cand = " ".join(words[:n])
+            low = cand.lower()
+            if low in NOT_CITIES or len(low) < 4:
+                continue
+            min_pop = (50000 if cc_hint else 250000) if n == 1 else (15000 if cc_hint else 50000)
+            c = best_city(low, cc_hint, None, min_pop)
+            if c:
+                counts[format_city(c)] += 1
+                break
+    return counts
+
+
+def detect_region_world(page_texts, ld_addrs, address_hint, curated, country, meta_text, body_text):
+    """Works out the working region for any country. Returns (main, others, source)."""
+    cands, label = Counter(), {}
+
+    def add(region, weight, lab):
+        cands[region] += weight
+        label.setdefault(region, lab)
+
+    for loc, reg, ctry in ld_addrs:
+        r = format_ld_address(loc, reg, ctry, country)
+        if r:
+            add(r, 10, "Website structured data (address)")
+    for url, text in page_texts:
+        for r, snippet in address_matches(text):
+            add(r, 8, f"Address on the website: “{snippet}” ({url})")
+    for r, snippet in address_matches(address_hint or ""):
+        add(r, 20, "Address column in your sheet")
+    if address_hint and not any(label[c] == "Address column in your sheet" for c in label):
+        for r, n in gazetteer_counts(address_hint, country).items():
+            add(r, 20 * n, "Address column in your sheet")
+
+    cur_main, cur_others, cur_src = curated
+    if cands:
+        ranked = [r for r, _ in cands.most_common()]
+        top = ranked[0]
+        city = top.split(",")[0].strip().lower()
+        if cur_main and (city in region_aliases(cur_main) or city == cur_main.split(",")[0].lower()):
+            return cur_main, ", ".join(ranked[1:4]), label[top]
+        return top, ", ".join(ranked[1:4]), label[top]
+    if cur_main:
+        return cur_main, cur_others, cur_src
+
+    gz = Counter()
+    for r, n in gazetteer_counts(meta_text, country).items():
+        gz[r] += 3 * n
+    for r, n in gazetteer_counts(body_text, country).items():
+        gz[r] += n
+    if gz and gz.most_common(1)[0][1] >= 3:
+        ranked = [r for r, _ in gz.most_common()]
+        return ranked[0], ", ".join(ranked[1:4]), "Place name found in website text (best guess, please check)"
+    return "", "", ""
+
+
 # =====================================================================
 # FETCHING
 # =====================================================================
@@ -262,6 +770,12 @@ def fetch(url, timeout):
             r = requests.get(url, headers=HEADERS, timeout=timeout, verify=verify)
             took = r.elapsed.total_seconds() if getattr(r, "elapsed", None) else 0.0
             if r.status_code in (401, 403, 429):
+                try:  # one more try that looks even more like a normal browser visit
+                    r2 = requests.get(url, headers=HEADERS_ALT, timeout=timeout, verify=verify)
+                    if r2.status_code < 400 and "html" in r2.headers.get("Content-Type", "").lower():
+                        return r2.text, r2.url, "", (r2.elapsed.total_seconds() if getattr(r2, "elapsed", None) else took)
+                except Exception:
+                    pass
                 return None, None, f"Blocked by site ({r.status_code})", took
             if r.status_code >= 400:
                 return None, None, f"Page error ({r.status_code})", took
@@ -341,8 +855,8 @@ def extract_emails(soup):
     return out
 
 
-def tidy_name(raw):
-    tokens = raw.split()
+def _tidy_tokens(tokens):
+    tokens = list(tokens)
     while tokens and tokens[0].lower() in NAME_STOPWORDS:
         tokens.pop(0)
     while tokens and tokens[-1].lower() in NAME_STOPWORDS:
@@ -356,6 +870,21 @@ def tidy_name(raw):
         if not re.fullmatch(TOKEN, t):
             return None
     return " ".join(tokens)
+
+
+def tidy_name(raw, side="left"):
+    """Cleans a captured name. If extra capitalised words came along (headings run into the name),
+    keep the words nearest the job title: the first ones when the title comes first, else the last."""
+    tokens = raw.split()
+    name = _tidy_tokens(tokens)
+    if name or len(tokens) <= 2:
+        return name
+    for n in (2, 3):
+        part = tokens[:n] if side == "left" else tokens[-n:]
+        name = _tidy_tokens(part)
+        if name:
+            return name
+    return None
 
 
 def jsonld_blocks(soup):
@@ -418,6 +947,32 @@ def places_from_jsonld(blocks):
     return " . ".join(out)
 
 
+BIZ_OWNER_PATTERNS = [
+    re.compile(r"(?i:\b(?:law\s+)?offices?\s+of|\bpractice\s+of)\s+(?:(?i:dr\.?|mr\.?|ms\.?|mrs\.?)\s+)?" + NAME),
+    re.compile(r",\s*" + NAME + r"\s*$"),
+    re.compile(r"^" + NAME + r",?\s+(?:Esq\.?|DDS|DMD|MD|DO|PhD|CPA|DC|DVM|JD)\b"),
+    re.compile(r"^(?i:dr\.?|doctor)\s+" + NAME),
+]
+
+
+def is_place_name(name):
+    g = geo()
+    if not g:
+        return False
+    return any(c["population"] >= 20000 for c in g["by_name"].get(name.lower(), []))
+
+
+def owner_from_business_name(name):
+    """For firms named after their owner, e.g. 'Law Offices of Sabrina Li'. Returns (name, note)."""
+    for pat in BIZ_OWNER_PATTERNS:
+        m = pat.search(name or "")
+        if m:
+            nm = tidy_name(m.group(1))
+            if nm and not is_place_name(nm):
+                return nm, f"Business name “{name}” (the person named is usually the owner; please verify)"
+    return None, None
+
+
 def find_owner_name(soup, blocks):
     """Returns (name, evidence) or (None, None)."""
     for raw in names_from_jsonld(blocks):
@@ -425,11 +980,15 @@ def find_owner_name(soup, blocks):
         if name:
             return name, "website structured data (founder/owner)"
     text = soup.get_text(" ", strip=True)
-    for pat in NAME_PATTERNS:
+    for pat, side in zip(NAME_PATTERNS, ("left", "right", "left", "left", "left")):
         for m in pat.finditer(text):
-            name = tidy_name(m.group(1))
+            name = tidy_name(m.group(1), side)
             if name:
-                return name, "page text: “" + m.group(0).strip()[:80] + "”"
+                snippet = m.group(0).strip()
+                at = snippet.find(name)
+                if side == "right" and at > 0:   # drop headings that ran into the name
+                    snippet = snippet[at:]
+                return name, "page text: “" + snippet[:80] + "”"
     return None, None
 
 
@@ -644,6 +1203,9 @@ def region_aliases(region):
 
 def mentions_region(text, region):
     t = (text or "").lower()
+    city = region.split(",")[0].strip().lower() if region else ""
+    if city and re.search(r"\b" + re.escape(city) + r"\b", t):
+        return True
     return any(re.search(r"\b" + re.escape(a) + r"\b", t) for a in region_aliases(region))
 
 
@@ -732,7 +1294,7 @@ def analyze_structure(link_paths, sitemap_urls, sitemap_src, region, btype, ment
             groups["-".join(toks[:2])] += 1
     clustered = any(c >= 4 for c in groups.values())
 
-    kw = TRADE.get(btype, ([], ""))[0]
+    kw = svc_keywords(btype)
     svc = [p for p, sl in slugs.items() if any(k in sl for k in kw)] if kw else None
 
     text = (mention_text or "").lower()
@@ -758,7 +1320,8 @@ def _pick(variants, seed):
     return variants[seed % len(variants)]
 
 
-def build_observation(soup, final_url, elapsed, region, btype, struct, seed):
+def build_observation(soup, final_url, elapsed, region, btype, struct, seed,
+                      area_pages="city or neighborhood pages"):
     """Finds the strongest real weakness on the site. Returns (sentence, section, kind).
     Every weakness is checked against what was actually found; the most serious one wins."""
     title = soup.title.string.strip() if soup.title and soup.title.string else ""
@@ -768,7 +1331,7 @@ def build_observation(soup, final_url, elapsed, region, btype, struct, seed):
     h1 = _short(h1s[0].get_text(" ", strip=True), 70) if h1s else ""
     imgs = soup.find_all("img")
     city = region.split(",")[0].strip() if region else ""
-    trade = TRADE.get(btype, ([], "your services"))[1]
+    phrase = search_phrase(btype)
     words = len(" ".join(t.get_text(" ", strip=True)
                          for t in soup.find_all(["p", "h1", "h2", "h3", "h4", "li"])).split())
     cands = []  # (severity, kind, sentence, section)
@@ -781,7 +1344,7 @@ def build_observation(soup, final_url, elapsed, region, btype, struct, seed):
 
     if not soup.find("meta", attrs={"name": re.compile(r"^viewport$", re.I)}):
         cands.append((95, "Not mobile-friendly", _pick([
-            f"Your homepage isn’t set up for phones, and most people searching for a {trade} are on mobile.",
+            "Your homepage isn’t set up for phones, and most local searches happen on mobile.",
             "Your site doesn’t adapt to phone screens, which is where most local searches happen."], seed),
             "homepage <head> (no viewport tag found)"))
 
@@ -798,9 +1361,10 @@ def build_observation(soup, final_url, elapsed, region, btype, struct, seed):
                 if one else f"{names} are named on your homepage, but neither has a page of its own."], seed)
         else:
             sentence = _pick([
-                "I couldn’t find any suburb or service-area pages on your site, so your homepage has to win every local search on its own.",
-                (f"There are no suburb pages on your site, so a search like “{trade} {city}” depends on your homepage alone."
-                 if city else "There are no suburb pages on your site, so every local search depends on your homepage alone.")],
+                f"I couldn’t find any {area_pages} on your site, so your homepage has to win every local search on its own.",
+                (f"There are no {area_pages} on your site, so a search like “{phrase} {city}” depends on your homepage alone."
+                 if (city and phrase) else
+                 f"There are no {area_pages} on your site, so every local search depends on your homepage alone.")],
                 seed)
         cands.append((90, "No suburb pages", sentence, struct["how"]))
 
@@ -824,8 +1388,8 @@ def build_observation(soup, final_url, elapsed, region, btype, struct, seed):
             "homepage headings (no H1 found)"))
     elif h1.lower().startswith(GENERIC_H1) and len(h1) < 40:
         cands.append((78, "Generic H1", (
-            f"Your main heading is just “{h1}”, which tells Google nothing about {trade}"
-            + (f" or {city}." if city else ".")), "homepage main heading (H1)"))
+            f"Your main heading is just “{h1}”, which tells Google nothing about what you do"
+            + (" or where you work." if city else ".")), "homepage main heading (H1)"))
     elif len(h1s) > 1:
         cands.append((60, "Multiple H1s", _pick([
             f"Your homepage has {len(h1s)} H1 headings, so Google gets mixed signals about the main topic.",
@@ -839,8 +1403,8 @@ def build_observation(soup, final_url, elapsed, region, btype, struct, seed):
             "homepage <title> tag (none found)"))
     elif title.lower().strip() in GENERIC_TITLES or len(title) < 12:
         cands.append((76, "Generic page title", (
-            f"Your homepage title is just “{_short(title)}”, so in Google it says nothing about {trade}"
-            + (f" or {city}." if city else ".")), "homepage <title> tag"))
+            f"Your homepage title is just “{_short(title)}”, so in Google it says nothing about what you do"
+            + (" or where you work." if city else ".")), "homepage <title> tag"))
 
     if city:
         h1_has = bool(h1) and mentions_region(h1, region)
@@ -969,8 +1533,12 @@ LEAD_COLS = [
 NUMERIC_COLS = ("SEO Score", "PageSpeed Performance", "PageSpeed SEO")
 
 
+AREA_PAGES = {"AU": "suburb pages", "NZ": "suburb pages", "UK": "town or area pages",
+              "IE": "town or area pages"}
+
+
 def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_pages,
-                 psi_on=False, psi_key=""):
+                 psi_on=False, psi_key="", sheet_email=""):
     out = {c: ("" if c not in NUMERIC_COLS else None) for c in LEAD_COLS}
 
     name_text = f"{name_hint} {category_hint}"
@@ -980,6 +1548,7 @@ def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_p
 
     meta_text, body_text, place_text = "", "", ""
     emails, pages = [], []
+    page_texts, ld_addrs, ld_types = [], [], []
     home = None  # (soup, final_url, elapsed)
 
     if not url:
@@ -1014,6 +1583,9 @@ def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_p
 
             for page_url, soup, _raw in pages:
                 blocks = jsonld_blocks(soup)
+                page_texts.append((page_url, soup.get_text(" ", strip=True)[:30000]))
+                ld_addrs += addresses_from_jsonld(blocks)
+                ld_types += schema_types(blocks)
                 place_text += " . " + places_from_jsonld(blocks)
                 meta_text += " . " + page_meta_text(soup)
                 if len(body_text) < 12000:
@@ -1050,13 +1622,38 @@ def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_p
             else:
                 out["Status"] = "Nothing found"
 
-    out["Business Type"], out["Business Type Source"] = classify_type(name_text, meta_text, body_text)
-    region, others, region_src = detect_region(
+    # owner named in the business itself, e.g. "Law Offices of Sabrina Li"
+    if not out["Owner Full Name"]:
+        nm, note = owner_from_business_name(name_hint)
+        if nm:
+            out["Owner Full Name"], out["Owner First Name"], out["Owner Last Name"] = nm, nm.split()[0], nm.split()[-1]
+            out["Name Source"] = note
+
+    # email from your own sheet when the website shows none
+    if not out["Email"] and sheet_email:
+        for cand in re.split(r"[;,\s]+", str(sheet_email)):
+            e = clean_email(cand)
+            if e:
+                out["Email"], out["Email Source"] = e, "Your uploaded sheet"
+                out["Email Check"] = mail_domain_status(e.split("@")[1])
+                out["Status"] = "OK (email from your sheet)" if home else f"Email from your sheet ({out['Status']})"
+                break
+
+    curated = detect_region(
         [(address_hint, 20, "Address column in your sheet"),
          (place_text, 10, "Website structured data (address / area served)"),
          (meta_text, 3, "Website titles and headings"),
          (body_text, 1, "Website text")], country)
+    region, others, region_src = detect_region_world(
+        page_texts, ld_addrs, address_hint, curated, country, meta_text, body_text)
     out["Working Region"], out["Other Regions"], out["Region Source"] = region, others, region_src
+
+    if (category_hint or "").strip():
+        out["Business Type"] = re.sub(r"\s+", " ", category_hint.strip())[:60]
+        out["Business Type Source"] = "Category column in your sheet"
+    else:
+        out["Business Type"], out["Business Type Source"] = classify_type(
+            name_text, meta_text, body_text, ld_types, region)
 
     if home:
         soup, final_url, took = home
@@ -1072,7 +1669,7 @@ def process_site(name_hint, raw_url, category_hint, address_hint, timeout, max_p
         out["Site Structure"] = struct["summary"]
         seed = zlib.crc32(host_of(final_url).encode())
         obs, section, kind = build_observation(soup, final_url, took, region, out["Business Type"],
-                                               struct, seed)
+                                               struct, seed, AREA_PAGES.get(country, "city or neighborhood pages"))
         out["Observation"] = obs
         out["Observation Type"] = kind
         out["Observation Source"] = f"{final_url} — {section}" if obs else ""
@@ -1118,7 +1715,8 @@ ALIAS_GROUPS = {
     "domain": ["domain", "websitedomain"],
     "email": ["email", "emailaddress", "leademail", "theiremail"],
     "type": ["businesstype", "type", "niche", "industry", "trade", "category"],
-    "region": ["region", "workingregion", "location", "city", "area", "serviceareas", "serviceregion"],
+    "region": ["region", "workingregion", "location", "area", "serviceareas", "serviceregion"],
+    "city": ["city", "town", "suburb", "primarycity"],
     "seo_score": ["seoscore", "score", "seopoints", "sitescore", "websitescore"],
     "seo_rating": ["seorating", "rating", "scorerating"],
     "seo_issues": ["seoissues", "issues", "problems", "seoproblems", "seoissue", "issue", "problem"],
@@ -1168,6 +1766,8 @@ def field_value(canon, r, sender):
         return ("" if v == "Unknown" else v), _s(r, "Business Type Source")
     if canon == "region":
         return _s(r, "Working Region"), _s(r, "Region Source")
+    if canon == "city":
+        return _s(r, "Working Region").split(",")[0].strip(), _s(r, "Region Source")
     if canon == "seo_score":
         v = r.get("SEO Score")
         ok = v is not None and not (isinstance(v, float) and pd.isna(v)) and v != ""
@@ -1769,12 +2369,14 @@ if files:
         g_url = guess_col(cols, ["website url", "webiste", "website", "url", "web", "site"])
         g_cat = guess_col(cols, ["category", "industry", "type"])
         g_addr = guess_col(cols, ["address", "location", "suburb", "city", "region"])
+        g_mail = guess_col(cols, ["email", "e-mail"], exclude=("check", "source"))
 
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3, c4, c5 = st.columns(5)
         col_name = c1.selectbox("Business name", opts, index=idx(g_name))
         col_url = c2.selectbox("Website URL", opts, index=idx(g_url))
         col_cat = c3.selectbox("Category (optional)", opts, index=idx(g_cat))
         col_addr = c4.selectbox("Address (optional)", opts, index=idx(g_addr))
+        col_mail = c5.selectbox("Email (optional)", opts, index=idx(g_mail))
 
         if col_name == none_opt or col_url == none_opt:
             st.warning("Please choose the Business name and Website URL columns.")
@@ -1784,6 +2386,7 @@ if files:
                 "Website URL": raw[col_url].astype(str).str.strip(),
                 "_cat": raw[col_cat].astype(str) if col_cat != none_opt else "",
                 "_addr": raw[col_addr].astype(str) if col_addr != none_opt else "",
+                "_semail": raw[col_mail].astype(str) if col_mail != none_opt else "",
             })
             work["_row"] = raw.index
             work = work[(work["Business Name"] != "") | (work["Website URL"] != "")]
@@ -1822,7 +2425,7 @@ if files:
                 with ThreadPoolExecutor(max_workers=workers) as ex:
                     futs = {
                         ex.submit(process_site, r["Business Name"], r["Website URL"], r["_cat"],
-                                  r["_addr"], timeout, max_pages, psi_on, psi_key): i
+                                  r["_addr"], timeout, max_pages, psi_on, psi_key, r["_semail"]): i
                         for i, r in work.iterrows()
                     }
                     for n, fut in enumerate(as_completed(futs), start=1):
@@ -1854,7 +2457,7 @@ if files:
                 dropped = work[~keep].reset_index(drop=True)
 
                 extras = [raw.loc[r].to_dict() for r in kept_full["_row"]]
-                hidden = ["_cat", "_addr", "_key", "_row"]
+                hidden = ["_cat", "_addr", "_semail", "_key", "_row"]
                 st.session_state["results"] = kept_full.drop(columns=hidden)
                 st.session_state["extras"] = extras
                 st.session_state["removed"] = dropped.drop(columns=hidden)
