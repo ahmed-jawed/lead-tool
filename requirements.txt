@@ -7,3 +7,4 @@ reportlab
 dnspython
 gspread>=6.0
 google-auth
+geonamescache
